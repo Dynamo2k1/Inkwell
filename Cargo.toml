@@ -25,6 +25,7 @@ rmcp = { version = "3.5.1", features = ["macros", "schemars", "server", "transpo
 tokio = { version = "1.53.3", features = ["full"] }
 sha2 = "0.10.9"
 base64 = "0.23.1"
+tempfile = "3.27.0"
 
 office-core = { path = "crates/office-core" }
 office-docx = { path = "crates/office-docx" }

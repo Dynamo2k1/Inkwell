@@ -76,7 +76,7 @@ cargo run -p xtask -- fetch-fixtures      # verify fixture checksums
 cargo run -p xtask -- diff-report <file>  # inspect a file's part list by hand
 ```
 
-29 tests pass across the workspace, all against real fixtures (not synthetic bytes), including
+33 tests pass across the workspace, all against real fixtures (not synthetic bytes), including
 explicit part-list-preservation checks on every edit path.
 
 ## Register with Claude Code

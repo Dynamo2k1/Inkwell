@@ -7,7 +7,7 @@
 //! instead of each format crate having to remember to apply it.
 
 use crate::diff::{self, PartMap};
-use crate::error::Result;
+use crate::error::{OfficeCoreError, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -99,21 +99,20 @@ impl<E> EditSession<E> {
         self.explicitly_removed.insert(part_name.into());
     }
 
-    /// Saves to `dest` (which may equal the original path) via `do_save`,
-    /// then runs the mandatory fidelity assertion against the freshly
-    /// written file. On assertion failure, the write to `dest` has
-    /// already happened — callers that need atomicity should save to a
-    /// temp path and rename only after this returns `Ok`.
+    /// Saves to `dest` (which may equal the original path) via `do_save`.
+    /// The result is written beside `dest` and must pass the mandatory
+    /// fidelity assertion before it replaces `dest`, so a rejected save
+    /// leaves the existing file untouched.
     pub fn save(
         &self,
         dest: impl AsRef<Path>,
         do_save: impl FnOnce(&E, &Path) -> office_oxide::Result<()>,
     ) -> Result<()> {
-        let dest = dest.as_ref();
-        do_save(&self.editor, dest)?;
-        let after = diff::snapshot(dest)?;
+        let staged = StagedFile::new(dest.as_ref())?;
+        do_save(&self.editor, staged.path())?;
+        let after = diff::snapshot(staged.path())?;
         diff::assert_save_preserved_fidelity(&self.before, &after, &self.explicitly_removed)?;
-        Ok(())
+        staged.replace()
     }
 
     pub fn source_path(&self) -> &Path {
@@ -155,12 +154,78 @@ impl<W> CreateSession<W> {
     ) -> Result<()> {
         let dest = dest.as_ref();
         if dest.exists() {
-            return Err(crate::error::OfficeCoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("{} already exists; office-rs create tools never overwrite", dest.display()),
-            )));
+            return Err(already_exists(dest));
         }
-        do_save(&self.writer, dest)?;
+        let staged = StagedFile::new(dest)?;
+        do_save(&self.writer, staged.path())?;
+        staged.create_new()
+    }
+}
+
+fn already_exists(dest: &Path) -> OfficeCoreError {
+    OfficeCoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{} already exists; Inkwell never overwrites it here", dest.display()),
+    ))
+}
+
+/// A save in progress: a temporary file in the destination's directory,
+/// deleted on drop unless it is moved into place.
+struct StagedFile {
+    dest: PathBuf,
+    temp: tempfile::TempPath,
+}
+
+impl StagedFile {
+    fn new(dest: &Path) -> Result<Self> {
+        // Follow symlinks, so the link's target is replaced and not the link.
+        let dest = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
+        let dir = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".inkwell-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The usual mode for a new file; the umask still applies.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let temp = builder.tempfile_in(dir)?.into_temp_path();
+        Ok(Self { dest, temp })
+    }
+
+    fn path(&self) -> &Path {
+        &self.temp
+    }
+
+    /// Moves the staged file over `dest`, keeping `dest`'s permissions.
+    fn replace(self) -> Result<()> {
+        self.sync()?;
+        if let Ok(existing) = std::fs::metadata(&self.dest) {
+            std::fs::set_permissions(&self.temp, existing.permissions())?;
+        }
+        self.temp.persist(&self.dest).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Moves the staged file to `dest`, failing if something is there.
+    fn create_new(self) -> Result<()> {
+        self.sync()?;
+        self.temp.persist_noclobber(&self.dest).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                already_exists(&self.dest)
+            } else {
+                e.error.into()
+            }
+        })
+    }
+
+    /// Flushes the contents to disk, so a crash can't leave an empty file
+    /// under the final name.
+    fn sync(&self) -> Result<()> {
+        std::fs::OpenOptions::new().write(true).open(&self.temp)?.sync_all()?;
         Ok(())
     }
 }
