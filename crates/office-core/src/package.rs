@@ -41,7 +41,12 @@ pub struct Relationship {
 
 impl Package {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let archive = zip::ZipArchive::new(Cursor::new(std::fs::read(path)?))?;
+        let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(path)?))?;
+        // Copying shared data once per entry could turn a small file into
+        // an enormous one. Office never writes files like that.
+        if archive.has_overlapping_files()? {
+            return Err(OfficeCoreError::Invalid("the file's zip entries overlap".into()));
+        }
         Ok(Self { archive, changed: BTreeMap::new() })
     }
 
@@ -245,17 +250,20 @@ impl Package {
         let mut saved = zip::ZipArchive::new(std::fs::File::open(path)?)?;
         let (mut missing, mut suspicious) = (Vec::new(), Vec::new());
         for i in 0..self.archive.len() {
-            let original = self.archive.by_index_raw(i)?;
+            let mut original = self.archive.by_index_raw(i)?;
             let name = original.name()?.into_owned();
             match saved.index_for_name(&name) {
                 None => missing.push(name),
                 Some(_) if self.changed.contains_key(&name) => {}
                 Some(index) => {
-                    let mut copy = saved.by_index(index)?;
-                    let expected = (original.crc32(), original.size());
-                    let same = (copy.crc32(), copy.size()) == expected;
-                    // Reading to the end checks the data against its CRC.
-                    if !same || std::io::copy(&mut copy, &mut std::io::sink()).is_err() {
+                    let mut copy = saved.by_index_raw(index)?;
+                    let same_header = (copy.crc32(), copy.size(), copy.compression())
+                        == (original.crc32(), original.size(), original.compression());
+                    // Still compressed, so a zip bomb costs nothing extra.
+                    let (mut before, mut after) = (Vec::new(), Vec::new());
+                    original.read_to_end(&mut before)?;
+                    copy.read_to_end(&mut after)?;
+                    if !same_header || before != after {
                         suspicious.push(format!("{name}: changed, but wasn't edited"));
                     }
                 }
@@ -342,5 +350,69 @@ mod tests {
         assert_eq!(resolve("ppt/slides/slide1.xml", "/ppt/media/a.png"), "ppt/media/a.png");
         assert_eq!(rels_name(""), "_rels/.rels");
         assert_eq!(rels_name("ppt/slides/slide1.xml"), "ppt/slides/_rels/slide1.xml.rels");
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, content) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn verification_notices_a_changed_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let [original, same, changed] = ["a", "b", "c"].map(|name| dir.path().join(name));
+        write_zip(&original, &[("part.bin", b"one")]);
+        write_zip(&same, &[("part.bin", b"one")]);
+        write_zip(&changed, &[("part.bin", b"two")]);
+        let mut package = Package::open(&original).unwrap();
+        package.verify(&same).unwrap();
+        let error = package.verify(&changed).unwrap_err();
+        assert!(matches!(error, OfficeCoreError::SuspiciousPartChange { .. }), "{error}");
+    }
+
+    /// Unpacking untouched parts would let a zip bomb stall every save.
+    #[test]
+    fn untouched_parts_are_compared_without_unpacking_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("part.bin", b"one")]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[30 + "part.bin".len()] = 0xFF; // The data can no longer be unpacked.
+        std::fs::write(&path, &bytes).unwrap();
+        let mut package = Package::open(&path).unwrap();
+        assert!(package.part("part.bin").is_err());
+        package.verify(&path).unwrap();
+    }
+
+    /// Otherwise a small file could be copied out into an enormous one.
+    #[test]
+    fn refuses_entries_that_share_their_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let noise: Vec<u8> =
+            (0..5_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        write_zip(&path, &[("a.bin", &noise), ("b.bin", &noise)]);
+        Package::open(&path).unwrap();
+
+        // Point the second directory entry at the first entry's data, and
+        // drop the second copy from the file.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let find = |bytes: &[u8], mark: &[u8]| -> Vec<usize> {
+            (0..bytes.len() - 3).filter(|&i| bytes[i..].starts_with(mark)).collect()
+        };
+        let second = find(&bytes, b"PK\x03\x04")[1];
+        let directory = find(&bytes, b"PK\x01\x02");
+        bytes[directory[1] + 42..directory[1] + 46].fill(0);
+        let end = find(&bytes, b"PK\x05\x06")[0];
+        bytes[end + 16..end + 20].copy_from_slice(&(second as u32).to_le_bytes());
+        bytes.drain(second..directory[0]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(zip::ZipArchive::new(Cursor::new(bytes)).unwrap().len(), 2);
+        let error = Package::open(&path).err().expect("accepted shared data");
+        assert!(error.to_string().contains("overlap"), "{error}");
     }
 }

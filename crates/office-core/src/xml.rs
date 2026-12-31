@@ -4,6 +4,7 @@
 //! as the author's application wrote it.
 
 use crate::error::{OfficeCoreError, Result};
+use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::ResolveResult;
 use std::borrow::Cow;
@@ -15,16 +16,28 @@ struct Node {
     first_child: Option<usize>,
     next_sibling: Option<usize>,
     namespace: usize,
+    /// The innermost `xmlns` declaration in scope.
+    scope: Option<usize>,
     /// Whole element, from `<` of the start tag to past `>` of the end tag.
     span: Range<usize>,
     /// Between the tags; empty at the end of the tag for `<a/>`.
     inner: Range<usize>,
 }
 
+/// An `xmlns` declaration, linked to the one it was added on top of.
+#[derive(Debug)]
+struct Declaration<'a> {
+    outer: Option<usize>,
+    /// Empty for the default namespace.
+    prefix: &'a str,
+    uri: Cow<'a, str>,
+}
+
 #[derive(Debug)]
 pub struct Tree<'a> {
     source: &'a str,
     nodes: Vec<Node>,
+    declarations: Vec<Declaration<'a>>,
     namespaces: Vec<String>,
 }
 
@@ -41,10 +54,12 @@ fn too_complex(what: &str) -> OfficeCoreError {
 #[derive(Clone, Copy)]
 struct Limits {
     elements: usize,
+    /// Different namespaces in the document, and declarations in scope at once.
     namespaces: usize,
+    depth: usize,
 }
 
-const LIMITS: Limits = Limits { elements: 5_000_000, namespaces: 1_000 };
+const LIMITS: Limits = Limits { elements: 5_000_000, namespaces: 500, depth: 1_000 };
 
 impl<'a> Tree<'a> {
     pub fn parse(source: &'a str) -> Result<Self> {
@@ -53,8 +68,15 @@ impl<'a> Tree<'a> {
 
     fn parse_within(source: &'a str, limits: Limits) -> Result<Self> {
         let mut reader = quick_xml::NsReader::from_str(source);
-        let mut tree = Tree { source, nodes: Vec::new(), namespaces: vec![String::new()] };
+        let mut tree = Tree {
+            source,
+            nodes: Vec::new(),
+            declarations: Vec::new(),
+            namespaces: vec![String::new()],
+        };
         let mut open: Vec<usize> = Vec::new();
+        // How many declarations are in scope inside each open element.
+        let mut in_scope: Vec<usize> = Vec::new();
         // The most recent child of each open element, to link siblings.
         let mut last_child: Vec<Option<usize>> = Vec::new();
         loop {
@@ -95,7 +117,18 @@ impl<'a> Tree<'a> {
                             None => tree.nodes[parent].first_child = Some(id),
                         }
                     }
+                    if open.len() >= limits.depth {
+                        return Err(too_complex("nested elements"));
+                    }
+                    let outer = open.last().and_then(|&parent| tree.nodes[parent].scope);
+                    let closing = if matches!(event, Event::Empty(_)) { 2 } else { 1 };
+                    let (scope, added) = tree.declare(&source[start + 1..end - closing], outer);
+                    let declared = in_scope.last().unwrap_or(&0) + added;
+                    if declared > limits.namespaces || tree.declarations.len() > limits.elements {
+                        return Err(too_complex("namespace declarations"));
+                    }
                     tree.nodes.push(Node {
+                        scope,
                         parent: open.last().copied(),
                         first_child: None,
                         next_sibling: None,
@@ -105,12 +138,14 @@ impl<'a> Tree<'a> {
                     });
                     if matches!(event, Event::Start(_)) {
                         open.push(id);
+                        in_scope.push(declared);
                         last_child.push(None);
                     }
                 }
                 Event::End(_) => {
                     let id = open.pop().ok_or_else(|| malformed("unexpected end tag"))?;
                     last_child.pop();
+                    in_scope.pop();
                     tree.nodes[id].inner.end = start;
                     tree.nodes[id].span.end = end;
                 }
@@ -125,6 +160,30 @@ impl<'a> Tree<'a> {
             return Err(malformed("no root element"));
         }
         Ok(tree)
+    }
+
+    /// Records the declarations in a start tag. Returns the innermost one
+    /// now in scope, and how many were added.
+    fn declare(&mut self, tag: &'a str, outer: Option<usize>) -> (Option<usize>, usize) {
+        let (mut scope, before) = (outer, self.declarations.len());
+        if tag.contains("xmlns") {
+            let name = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
+            for attribute in Attributes::new(tag, name).flatten() {
+                let key: &'a str = attribute.key.0;
+                let prefix = match key.strip_prefix("xmlns") {
+                    Some("") => "",
+                    Some(rest) if rest.starts_with(':') => &rest[1..],
+                    _ => continue,
+                };
+                let uri = match attribute.value {
+                    Cow::Borrowed(raw) if !raw.contains('&') => Cow::Borrowed(raw),
+                    raw => Cow::Owned(unescape(&raw)),
+                };
+                self.declarations.push(Declaration { outer: scope, prefix, uri });
+                scope = Some(self.declarations.len() - 1);
+            }
+        }
+        (scope, self.declarations.len() - before)
     }
 
     pub fn root(&self) -> Element<'_> {
@@ -227,30 +286,29 @@ impl<'t> Element<'t> {
         let found = tag.attributes().flatten().find(|a| {
             let key: &str = a.key.as_ref();
             key.split_once(':').is_some_and(|(prefix, name)| {
-                name == local && self.resolve(prefix).as_deref() == Some(namespace)
+                name == local && self.resolve(prefix) == Some(namespace)
             })
         })?;
         Some(unescape(&found.value))
     }
 
+    /// The declarations in scope here, innermost first.
+    fn scope(&self) -> impl Iterator<Item = &'t Declaration<'t>> + use<'t> {
+        let all = &self.tree.declarations;
+        std::iter::successors(self.node().scope, |&id| all[id].outer).map(|id| &all[id])
+    }
+
     /// What `prefix` is bound to here (`""` for the default namespace).
-    fn resolve(&self, prefix: &str) -> Option<String> {
-        let declaration =
-            if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
-        std::iter::successors(Some(*self), |e| e.parent()).find_map(|e| e.attr(&declaration))
+    fn resolve(&self, prefix: &str) -> Option<&'t str> {
+        self.scope().find(|d| d.prefix == prefix).map(|d| d.uri.as_ref())
     }
 
     /// A prefix bound to `namespace` here, if there is one.
-    pub fn prefix_for(&self, namespace: &str) -> Option<String> {
-        std::iter::successors(Some(*self), |e| e.parent()).find_map(|e| {
-            let tag = e.tag();
-            let found = tag.attributes().flatten().find_map(|a| {
-                let key: &str = a.key.as_ref();
-                let prefix = key.strip_prefix("xmlns:")?;
-                (unescape(&a.value) == namespace).then(|| prefix.to_string())
-            });
-            found.filter(|prefix| self.resolve(prefix).as_deref() == Some(namespace))
-        })
+    pub fn prefix_for(&self, namespace: &str) -> Option<&'t str> {
+        let bound = |d: &&Declaration| {
+            d.uri == namespace && !d.prefix.is_empty() && self.resolve(d.prefix) == Some(namespace)
+        };
+        self.scope().find(bound).map(|d| d.prefix)
     }
 
     /// The `xmlns` declarations a fragment placed inside this element needs
@@ -258,7 +316,7 @@ impl<'t> Element<'t> {
     pub fn declarations(&self, wanted: &[(&str, &str)]) -> String {
         let mut out = String::new();
         for (prefix, uri) in wanted {
-            if self.resolve(prefix).as_deref() != Some(*uri) {
+            if self.resolve(prefix) != Some(*uri) {
                 let colon = if prefix.is_empty() { "" } else { ":" };
                 out.push_str(&format!(" xmlns{colon}{prefix}=\"{uri}\""));
             }
@@ -387,6 +445,18 @@ mod tests {
     }
 
     #[test]
+    fn inner_declarations_take_precedence() {
+        let source = r#"<a xmlns:x="1"><b xmlns:x="2" xmlns:y="1"><c x:v="in" y:v="out"/></b><d x:v="1"/></a>"#;
+        let tree = Tree::parse(source).unwrap();
+        let find = |name| tree.root().descendants().find(|e| e.local_name() == name).unwrap();
+        assert_eq!(find("c").attr_ns("2", "v").as_deref(), Some("in"));
+        assert_eq!(find("c").attr_ns("1", "v").as_deref(), Some("out"));
+        assert_eq!(find("c").prefix_for("1"), Some("y"), "x means something else here");
+        assert_eq!(find("d").attr_ns("1", "v").as_deref(), Some("1"));
+        assert_eq!(find("d").prefix_for("2"), None);
+    }
+
+    #[test]
     fn rejects_broken_documents() {
         for bad in ["", "<a>", "<a></b>", "<a/><b/>", "<a><b></a>", "<p:a/>", "<a"] {
             assert!(Tree::parse(bad).is_err(), "accepted {bad:?}");
@@ -395,11 +465,17 @@ mod tests {
 
     #[test]
     fn refuses_documents_built_to_exhaust_memory() {
-        let limits = Limits { elements: 3, namespaces: 3 };
+        let limits = Limits { elements: 3, namespaces: 3, depth: 2 };
         assert!(Tree::parse_within("<a><b/><b/></a>", limits).is_ok());
         assert!(Tree::parse_within("<a><b/><b/><b/></a>", limits).is_err());
         let many = r#"<a><b xmlns="1"/><b xmlns="2"/><b xmlns="3"/></a>"#;
-        assert!(Tree::parse_within(many, Limits { elements: 10, namespaces: 3 }).is_err());
+        assert!(Tree::parse_within(many, Limits { elements: 10, namespaces: 3, depth: 9 }).is_err());
+        assert!(Tree::parse_within("<a><b><c/></b></a>", limits).is_err(), "too deep");
+        let nested = r#"<a xmlns:p="1" xmlns:q="1"><b xmlns:r="1" xmlns:s="1"/></a>"#;
+        assert!(Tree::parse_within(nested, limits).is_err(), "too many declarations in scope");
+        let siblings = r#"<a><b xmlns:p="1" xmlns:q="1"/><b xmlns:p="1" xmlns:q="1"/></a>"#;
+        let limits = Limits { elements: 10, ..limits };
+        assert!(Tree::parse_within(siblings, limits).is_ok(), "never more than two in scope");
     }
 
     #[test]
