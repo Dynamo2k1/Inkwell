@@ -8,7 +8,7 @@
 //! `cargo xtask diff-report <file>` — runs the same part-list snapshot
 //! office_inspect uses, and prints it.
 //!
-//! `cargo xtask corpus <folder>` — see [`corpus`].
+//! `cargo xtask corpus <folder> [<results>]` — see [`corpus`].
 
 mod corpus;
 
@@ -25,15 +25,15 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("fetch-fixtures") => fetch_fixtures(),
         Some("corpus") => {
-            let folder = args.get(1).context("usage: cargo xtask corpus <folder>")?;
-            corpus::run(Path::new(folder))
+            let folder = args.get(1).context("usage: cargo xtask corpus <folder> [<results>]")?;
+            corpus::run(Path::new(folder), args.get(2).map(Path::new))
         }
         Some("diff-report") => {
             let path = args.get(1).context("usage: cargo xtask diff-report <file>")?;
             diff_report(Path::new(path))
         }
         _ => {
-            eprintln!("usage: cargo xtask <fetch-fixtures|corpus <folder>|diff-report <file>>");
+            eprintln!("usage: cargo xtask <fetch-fixtures|corpus <folder> [<results>]|diff-report <file>>");
             std::process::exit(1);
         }
     }

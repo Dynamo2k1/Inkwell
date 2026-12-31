@@ -1,1 +1,3 @@
 /target
+/tests/validator/bin/
+/tests/validator/obj/

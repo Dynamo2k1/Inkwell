@@ -56,8 +56,9 @@ crates/
   office-xlsx/   xlsx read/create/edit, built only on office-core
   office-pptx/   pptx read/create/edit, built only on office-core
   office-mcp/    the rmcp stdio server (binary: office-mcp)
-xtask/           cargo xtask fetch-fixtures / diff-report
-tests/fixtures/  real, Office-authored fixtures (MIT-licensed), checksummed in MANIFEST.toml
+xtask/           cargo xtask fetch-fixtures / corpus / diff-report
+tests/fixtures/  real files from MIT-licensed projects, checksummed in MANIFEST.toml
+tests/validator/ checks edited files with Microsoft's Open XML SDK (needs .NET 10)
 docs/adr/        the two decisions worth reading before changing core behavior
 ```
 
@@ -75,8 +76,14 @@ cargo run -p xtask -- fetch-fixtures      # verify fixture checksums
 cargo run -p xtask -- diff-report <file>  # inspect a file's part list by hand
 ```
 
-The tests include real Word, Excel and PowerPoint files, and check that edits leave every unrelated
-part of the file identical.
+The tests make every kind of edit to real Word, Excel and PowerPoint files with charts, tracked
+changes, pivot tables, macros and more, and check that nothing else in them changed. To do that with
+your own files, and then compare the errors Microsoft's validator finds before and after each edit:
+
+```bash
+cargo run --release -p xtask -- corpus <folder> target/results   # target/results must not exist yet
+dotnet run -c Release --project tests/validator -- target/results
+```
 
 ## Register with Claude Code
 

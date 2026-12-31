@@ -1,5 +1,7 @@
-//! `cargo xtask corpus <folder>`: makes every kind of edit to every Office
-//! file in a folder and checks that nothing else in the file changed.
+//! `cargo xtask corpus <folder> [<results>]`: makes every kind of edit to
+//! every Office file in a folder and checks that nothing else in the file
+//! changed. Keeps the edited files if given a folder for the results, for
+//! `tests/validator` to check.
 //!
 //! The checks read the zip directly and don't rely on the ones that run
 //! during a save, so they can catch a mistake in those.
@@ -301,7 +303,13 @@ enum Outcome {
     Refused(String),
 }
 
-fn try_edit(edit: &Edit, source: &Path, before: &Parts, folder: &Path) -> Result<Outcome> {
+fn try_edit(
+    edit: &Edit,
+    source: &Path,
+    before: &Parts,
+    folder: &Path,
+    keep: Option<&Path>,
+) -> Result<Outcome> {
     let extension = source.extension().and_then(|e| e.to_str()).unwrap_or_default();
     let folder = tempfile::tempdir_in(folder)?;
     let input = folder.path().join(format!("in.{extension}"));
@@ -332,6 +340,11 @@ fn try_edit(edit: &Edit, source: &Path, before: &Parts, folder: &Path) -> Result
             if !edit.in_place && std::fs::read(&input)? != original {
                 bail!("changed its source");
             }
+            if let Some(keep) = keep {
+                std::fs::create_dir_all(keep)?;
+                std::fs::copy(source, keep.join(format!("before.{extension}")))?;
+                std::fs::copy(&output, keep.join(format!("{}.{extension}", edit.name)))?;
+            }
             (edit.check)(before, &parts(&output)?)?;
             // A file that could be read before has to be readable after.
             if office_oxide::Document::open(source).is_ok() {
@@ -354,7 +367,7 @@ fn find(folder: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub fn check(folder: &Path) -> Result<Report> {
+pub fn check(folder: &Path, results: Option<&Path>) -> Result<Report> {
     let mut files = Vec::new();
     find(folder, &mut files).with_context(|| format!("reading {}", folder.display()))?;
     files.sort();
@@ -372,8 +385,10 @@ pub fn check(folder: &Path) -> Result<Report> {
                         continue;
                     };
                     report.lock().unwrap().files += 1;
+                    let keep = results.map(|results| results.join(&name));
                     for edit in edits_for(file) {
-                        let outcome = try_edit(edit, file, &before, scratch.path());
+                        let outcome =
+                            try_edit(edit, file, &before, scratch.path(), keep.as_deref());
                         let mut report = report.lock().unwrap();
                         report.edits += 1;
                         match outcome {
@@ -395,8 +410,13 @@ pub fn check(folder: &Path) -> Result<Report> {
     Ok(report)
 }
 
-pub fn run(folder: &Path) -> Result<()> {
-    let report = check(folder)?;
+pub fn run(folder: &Path, results: Option<&Path>) -> Result<()> {
+    if let Some(results) = results {
+        // Files left from an earlier run would be checked as if they were new.
+        std::fs::create_dir(results)
+            .with_context(|| format!("{} has to be a new folder", results.display()))?;
+    }
+    let report = check(folder, results)?;
     let refused: usize = report.refused.values().map(Vec::len).sum();
     println!("{} files, {} edits, {refused} refused", report.files, report.edits);
     for (reason, edits) in &report.refused {
@@ -419,7 +439,7 @@ mod tests {
     #[test]
     fn every_edit_leaves_the_rest_of_every_corpus_file_alone() {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/corpus");
-        let report = check(&corpus).unwrap();
+        let report = check(&corpus, None).unwrap();
         assert_eq!(report.failures, Vec::<String>::new());
         assert!(report.files >= 21, "only {} files", report.files);
         // An edit that is turned down tests nothing, so list each here.
