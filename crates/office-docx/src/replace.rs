@@ -3,7 +3,7 @@
 use crate::markup::W;
 use office_core::error::Result;
 use office_core::text::{Budget, Paragraph, ReplaceReport, Segment, Style, covers, is_plain, spans};
-use office_core::xml::{self, Element, Tree, escape};
+use office_core::xml::{self, Element, Tree};
 use std::ops::Range;
 
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -51,14 +51,6 @@ fn read<'t>(paragraph: Element<'t>, bound: &[Range<usize>]) -> Paragraph<'t> {
     Paragraph { segments, visible }
 }
 
-/// The replacement as the inside of a `w:t`, closing and reopening it
-/// around line breaks and tabs.
-fn replacement(text: &str, prefix: &str) -> String {
-    let split = |name| format!(r#"</{prefix}t><{prefix}{name}/><{prefix}t xml:space="preserve">"#);
-    let text = text.replace("\r\n", "\n");
-    escape(&text).replace('\t', &split("tab")).replace('\n', &split("br"))
-}
-
 /// Replaces `find` throughout a part. Returns the new source if anything
 /// changed.
 pub fn replace(
@@ -76,11 +68,14 @@ pub fn replace(
     // counted as separate matches.
     let copies = spans(root, |e| e.is(MC, "Fallback"));
 
-    let inside = |t: Element| {
-        replacement(with, t.qualified_name().strip_suffix('t').unwrap_or_default())
+    // Tabs and line breaks sit between text elements in a run.
+    let special = |t: Element| {
+        let p = t.qualified_name().strip_suffix('t').unwrap_or_default();
+        let split = |name| format!(r#"</{p}t><{p}{name}/><{p}t xml:space="preserve">"#);
+        vec![('\t', split("tab")), ('\n', split("br"))]
     };
     let attributes = r#" xml:space="preserve""#;
-    let style = Style { attributes, drop_empty: true, budget, replacement: &inside };
+    let style = Style { attributes, drop_empty: true, budget, with, special: &special };
     let mut report = ReplaceReport::default();
     let mut edits = Vec::new();
     for element in root.descendants().filter(|e| e.is(W, "p")) {

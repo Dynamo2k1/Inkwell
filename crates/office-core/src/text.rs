@@ -65,8 +65,11 @@ pub struct Style<'a> {
     /// Whether a text element may be left out when nothing remains in it.
     pub drop_empty: bool,
     pub budget: &'a Budget,
-    /// The replacement as it goes inside the given text element.
-    pub replacement: &'a dyn Fn(Element) -> String,
+    /// The replacement text.
+    pub with: &'a str,
+    /// Characters that need markup of their own inside the given element,
+    /// such as line breaks, with that markup.
+    pub special: &'a dyn Fn(Element) -> Vec<(char, String)>,
 }
 
 impl Paragraph<'_> {
@@ -78,6 +81,33 @@ impl Paragraph<'_> {
         }
         let skipped = self.visible.matches(find).count().saturating_sub(replaced);
         Ok(ReplaceReport { replacements: replaced, skipped })
+    }
+}
+
+/// The replacement as it goes inside a text element. Nothing is built
+/// until `size` has been charged to the budget.
+struct Replacement {
+    text: String,
+    special: Vec<(char, String)>,
+    size: usize,
+}
+
+impl Replacement {
+    fn new(style: &Style, element: Element) -> Self {
+        let text = escape(&style.with.replace("\r\n", "\n"));
+        let special = (style.special)(element);
+        let extra = special.iter().map(|(c, markup)| text.matches(*c).count().saturating_mul(markup.len()));
+        let size = extra.fold(text.len(), usize::saturating_add);
+        Self { text, special, size }
+    }
+
+    fn append_to(&self, out: &mut String) {
+        for c in self.text.chars() {
+            match self.special.iter().find(|(special, _)| *special == c) {
+                Some((_, markup)) => out.push_str(markup),
+                None => out.push(c),
+            }
+        }
     }
 }
 
@@ -98,14 +128,14 @@ fn replace_in(
         if !touching.is_empty() {
             let name = element.qualified_name();
             let (open, close) = (format!("<{name}{}>", style.attributes), format!("</{name}>"));
+            let replacement = Replacement::new(style, *element);
             let (mut markup, mut position) = (open.clone(), start);
             for found in touching {
                 // It goes where the match starts, and so looks like that.
                 if found.start >= start {
                     markup += &escape(&joined[position..found.start]);
-                    let replacement = (style.replacement)(*element);
-                    style.budget.spend(replacement.len())?;
-                    markup += &replacement;
+                    style.budget.spend(replacement.size)?;
+                    replacement.append_to(&mut markup);
                 }
                 position = found.end.min(end);
             }

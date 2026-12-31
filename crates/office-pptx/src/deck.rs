@@ -13,6 +13,8 @@ const FIRST_SLIDE_ID: u32 = 256;
 const SLIDE_ID_LIMIT: u32 = 2_147_483_648;
 /// Large corporate templates have a hundred or so layouts per master.
 const MAX_LAYOUTS: usize = 1_000;
+/// Slides and notes pages one edit will look through.
+const MAX_PAGES: usize = 20_000;
 
 pub struct Deck {
     pub package: Package,
@@ -75,7 +77,11 @@ impl Deck {
                 .ok_or_else(|| invalid(format!("the slide list has a broken link ({link})")))?;
             if seen.insert(slide.clone()) {
                 parts.push(slide.clone());
-                parts.extend(self.package.related(slide, "notesSlide")?);
+                let notes = self.package.related(slide, "notesSlide")?;
+                parts.extend(notes.filter(|notes| seen.insert(notes.clone())));
+            }
+            if parts.len() > MAX_PAGES {
+                return Err(invalid("the deck has too many slides to edit safely"));
             }
         }
         Ok(parts)

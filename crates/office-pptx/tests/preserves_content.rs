@@ -227,3 +227,20 @@ fn nested_text_elements_do_not_crash_a_replacement() {
     let report = office_pptx::replace_text(&path, "old", "new").unwrap();
     assert_eq!((report.replacements, report.skipped), (1, 1));
 }
+
+#[test]
+fn notes_shared_by_two_slides_are_replaced_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second, path] = ["1.pptx", "2.pptx", "deck.pptx"].map(|name| dir.path().join(name));
+    let notes = SlideSpec { notes: Some("cat".into()), ..Default::default() };
+    office_pptx::add_slide(fixture("pptx_h2non_sample.pptx"), &first, notes).unwrap();
+    office_pptx::add_slide(&first, &second, SlideSpec::default()).unwrap();
+    let mut package = office_core::package::Package::open(&second).unwrap();
+    package.relate("ppt/slides/slide3.xml", "notesSlide", "ppt/notesSlides/notesSlide1.xml").unwrap();
+    package.save_new(&path).unwrap();
+
+    let report = office_pptx::replace_text(&path, "cat", "cat cat").unwrap();
+    assert_eq!(report.replacements, 1);
+    let notes = text(&parts(&path)["ppt/notesSlides/notesSlide1.xml"]);
+    assert_eq!(notes.matches("cat").count(), 2, "{notes}");
+}
