@@ -441,7 +441,7 @@ mod tests {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/corpus");
         let report = check(&corpus, None).unwrap();
         assert_eq!(report.failures, Vec::<String>::new());
-        assert!(report.files >= 21, "only {} files", report.files);
+        assert!(report.files >= 22, "only {} files", report.files);
         // An edit that is turned down tests nothing, so list each here.
         let mut refused: Vec<&str> =
             report.refused.values().flatten().filter_map(|edit| edit.split(['/', '\\']).next_back()).collect();

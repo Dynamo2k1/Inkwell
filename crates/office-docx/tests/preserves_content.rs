@@ -119,6 +119,34 @@ fn insert_image_preserves_everything() {
     assert_eq!(images.count(), 2);
 }
 
+/// Files from other programs often declare only the prefixes they use.
+#[test]
+fn additions_declare_prefixes_the_document_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let drop_prefix = |xml: String| {
+        let from = xml.find(" xmlns:wp=").unwrap();
+        let end = from + 11 + xml[from + 11..].find('"').unwrap() + 1;
+        format!("{}{}", &xml[..from], &xml[end..])
+    };
+    let source = altered_document(dir.path(), drop_prefix);
+    let png = std::fs::read(fixture("tiny_red.png")).unwrap();
+    let [text, table, second_table, image] =
+        ["text", "table", "second", "image"].map(|name| dir.path().join(format!("{name}.docx")));
+    let rows = vec![vec!["Region".into(), "Sales".into()]];
+    office_docx::append_paragraph(&source, &text, vec![RunSpec::plain("<w:p>")], None).unwrap();
+    office_docx::insert_table(&text, &table, rows.clone()).unwrap();
+    office_docx::insert_table(&table, &second_table, rows).unwrap();
+    office_docx::insert_image(&second_table, &image, png, office_oxide::ir::ImageFormat::Png, None)
+        .unwrap();
+
+    for path in [&text, &table, &second_table, &image] {
+        let document = String::from_utf8(parts(path)["word/document.xml"].clone()).unwrap();
+        office_core::xml::Tree::parse(&document).unwrap();
+    }
+    let text = office_docx::read(&image).unwrap().plain_text;
+    assert!(text.contains("<w:p>") && text.contains("Region"), "{text}");
+}
+
 /// If some paragraphs have ids and others don't, Word may renumber them all,
 /// which breaks comment threads and anything else that refers to them.
 #[test]

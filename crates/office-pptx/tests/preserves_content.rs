@@ -244,3 +244,24 @@ fn notes_shared_by_two_slides_are_replaced_once() {
     let notes = text(&parts(&path)["ppt/notesSlides/notesSlide1.xml"]);
     assert_eq!(notes.matches("cat").count(), 2, "{notes}");
 }
+
+/// A notes page without a text box needs not declare the prefix of the
+/// text that is about to be added.
+#[test]
+fn notes_added_to_an_empty_page_declare_their_prefixes() {
+    const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    let dir = tempfile::tempdir().unwrap();
+    let [first, bare, dest] = ["1.pptx", "bare.pptx", "out.pptx"].map(|name| dir.path().join(name));
+    let spec = SlideSpec { notes: Some("cat".into()), ..Default::default() };
+    office_pptx::add_slide(fixture("pptx_h2non_sample.pptx"), &first, spec).unwrap();
+    let mut package = office_core::package::Package::open(&first).unwrap();
+    let page = format!(r#"<p:notes xmlns:p="{P}"><p:cSld><p:spTree/></p:cSld></p:notes>"#);
+    package.set("ppt/notesSlides/notesSlide1.xml", page);
+    package.save_new(&bare).unwrap();
+
+    let slides = parts(&bare).keys().filter(|name| name.starts_with("ppt/slides/slide")).count();
+    office_pptx::set_notes(&bare, &dest, slides - 1, "dog").unwrap();
+    let notes = text(&parts(&dest)["ppt/notesSlides/notesSlide1.xml"]);
+    office_core::xml::Tree::parse(&notes).unwrap();
+    assert!(notes.contains("dog"), "{notes}");
+}

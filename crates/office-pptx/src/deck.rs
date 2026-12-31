@@ -272,7 +272,7 @@ impl Deck {
             .child(P, "cSld")
             .and_then(|e| e.child(P, "spTree"))
             .ok_or_else(|| invalid(format!("{slide} has no shape tree")))?;
-        let markup = shape(next_shape_id(shapes));
+        let markup = shapes.adapt(&shape(next_shape_id(shapes)), NAMESPACES)?;
         let edit = match shapes.child(P, "extLst") {
             Some(extensions) => extensions.insert_before(markup),
             None => shapes.append(markup),
@@ -315,12 +315,7 @@ impl Deck {
                 markup::placeholder(id, "Notes Placeholder", markup::NOTES_BODY_PH, &paragraphs)
             });
         };
-        let declarations = body.declarations(&[("a", A)]);
-        let paragraphs =
-            markup::paragraphs(text).replace("<a:p>", &format!("<a:p{declarations}>")).replace(
-                "<a:p/>",
-                &format!("<a:p{declarations}/>"),
-            );
+        let paragraphs = body.adapt(&markup::paragraphs(text), &[("a", A)])?;
         let old = body.children().filter(|e| e.is(A, "p"));
         let mut edits: Vec<xml::Edit> = old.map(|p| p.replace("")).collect();
         edits.push(body.append(paragraphs));

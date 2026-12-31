@@ -54,20 +54,8 @@ impl Document {
         let after_table = content.last().is_some_and(|e| e.is(W, "tbl"));
         let separator = if after_table && blocks.starts_with("<w:tbl>") { "<w:p/>" } else { "" };
 
-        let declarations = body.declarations(NAMESPACES);
         let blocks = with_paragraph_ids(&format!("{separator}{blocks}"), body, &tree);
-        let blocks = if declarations.is_empty() {
-            blocks
-        } else {
-            // An unusual document binds our prefixes differently.
-            let mut out = blocks;
-            for tag in ["<w:p>", "<w:p/>", "<w:p ", "<w:tbl>"] {
-                let end = &tag[tag.trim_end_matches(['>', '/', ' ']).len()..];
-                let name = &tag[..tag.len() - end.len()];
-                out = out.replace(tag, &format!("{name}{declarations}{end}"));
-            }
-            out
-        };
+        let blocks = body.adapt(&blocks, NAMESPACES)?;
         let edit = match section {
             Some(section) => section.insert_before(blocks),
             None => body.append(blocks),

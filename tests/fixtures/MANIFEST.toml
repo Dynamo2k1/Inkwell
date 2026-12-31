@@ -175,6 +175,13 @@ source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a76
 license = "MIT"
 sha256 = "3bae60102f09dfdca20e14d6cad1690689fa71fcf40fb657317be44ffe4d64aa"
 
+[[fixture]]
+file = "corpus/Open-XML-SDK/few_prefixes.docx"
+features = "declares only the prefixes it uses, as files from other programs often do"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/test.docx"
+license = "MIT"
+sha256 = "fa2853c98e36b4a2c6b3c5d742fea57ed7f376f1f0181cc84d9505608862c2ec"
+
 # Not yet vendored, found on disk, candidates for Phase 1 (office-legacy):
 #   github.com/gabriel-vasile/mimetype testdata/{doc.doc,xls.xls,ppt.ppt} (MIT)
 # Not vendored at all — the user's own real files under ~/Downloads, a

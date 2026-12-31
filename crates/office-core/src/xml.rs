@@ -102,6 +102,9 @@ impl<'a> Tree<'a> {
                 _ => 0,
             };
             let end = reader.buffer_position() as usize;
+            if let Event::Start(tag) | Event::Empty(tag) = &event {
+                check_attributes(tag)?;
+            }
             match event {
                 Event::Start(_) | Event::Empty(_) => {
                     let id = tree.nodes.len();
@@ -170,7 +173,7 @@ impl<'a> Tree<'a> {
         let (mut scope, before) = (outer, self.declarations.len());
         if tag.contains("xmlns") {
             let name = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
-            for attribute in Attributes::new(tag, name).flatten() {
+            for attribute in Attributes::new(tag, name).with_checks(false).flatten() {
                 let key: &'a str = attribute.key.0;
                 let prefix = match key.strip_prefix("xmlns") {
                     Some("") => "",
@@ -299,7 +302,7 @@ impl<'t> Element<'t> {
     /// The decoded value of an attribute, by its name as written.
     pub fn attr(&self, name: &str) -> Option<String> {
         let tag = self.tag();
-        let found = tag.attributes().flatten().find(|a| {
+        let found = tag.attributes().with_checks(false).flatten().find(|a| {
             let key: &str = a.key.as_ref();
             key == name
         })?;
@@ -309,7 +312,7 @@ impl<'t> Element<'t> {
     /// The decoded value of a namespaced attribute, whatever its prefix.
     pub fn attr_ns(&self, namespace: &str, local: &str) -> Option<String> {
         let tag = self.tag();
-        let found = tag.attributes().flatten().find(|a| {
+        let found = tag.attributes().with_checks(false).flatten().find(|a| {
             let key: &str = a.key.as_ref();
             key.split_once(':').is_some_and(|(prefix, name)| {
                 name == local && self.resolve(prefix) == Some(namespace)
@@ -343,11 +346,29 @@ impl<'t> Element<'t> {
         let mut out = String::new();
         for (prefix, uri) in wanted {
             if self.resolve(prefix) != Some(*uri) {
-                let colon = if prefix.is_empty() { "" } else { ":" };
-                out.push_str(&format!(" xmlns{colon}{prefix}=\"{uri}\""));
+                out.push_str(&declaration(prefix, uri));
             }
         }
         out
+    }
+
+    /// `markup`, one or more elements that use the prefixes in `wanted`,
+    /// ready to be placed inside this element: each gets the declarations
+    /// that are missing here.
+    pub fn adapt(&self, markup: &str, wanted: &[(&str, &str)]) -> Result<String> {
+        let declarations = self.declarations(wanted);
+        if declarations.is_empty() {
+            return Ok(markup.to_string());
+        }
+        let all: String = wanted.iter().map(|(prefix, uri)| declaration(prefix, uri)).collect();
+        let wrapped = format!("<adapt{all}>{markup}</adapt>");
+        let tree = Tree::parse(&wrapped)?;
+        let mut out = String::with_capacity(markup.len() + declarations.len());
+        for element in tree.root().children() {
+            let (name, rest) = element.outer_xml().split_at(1 + element.qualified_name().len());
+            out.extend([name, &declarations, rest]);
+        }
+        Ok(out)
     }
 
     pub fn insert_before(&self, markup: impl Into<String>) -> Edit {
@@ -380,7 +401,7 @@ impl<'t> Element<'t> {
             false => self.node().inner.start - 1,
         };
         let tag = &source[name_end..tag_end];
-        let found = Attributes::new(tag, 0).flatten().find_map(|a| {
+        let found = Attributes::new(tag, 0).with_checks(false).flatten().find_map(|a| {
             let (key, Cow::Borrowed(raw)) = (a.key.0, a.value) else { return None };
             let offset = |part: &str| part.as_ptr() as usize - source.as_ptr() as usize;
             (key == name).then(|| (offset(key), offset(raw)..offset(raw) + raw.len()))
@@ -428,28 +449,57 @@ pub fn apply(source: &str, mut edits: Vec<Edit>) -> Result<String> {
     Ok(out)
 }
 
+fn declaration(prefix: &str, uri: &str) -> String {
+    let colon = if prefix.is_empty() { "" } else { ":" };
+    format!(" xmlns{colon}{prefix}=\"{uri}\"")
+}
+
+/// Fails if a start tag's attributes are malformed or repeated, which makes
+/// Office report the whole file as damaged.
+fn check_attributes(tag: &BytesStart) -> Result<()> {
+    let mut attributes = tag.attributes();
+    // The reader's own check for repeats compares every pair.
+    let mut keys = attributes.with_checks(false).map(|a| a.map(|a| a.key.0));
+    let Some(first) = keys.next().transpose().map_err(malformed)? else { return Ok(()) };
+    let Some(second) = keys.next().transpose().map_err(malformed)? else { return Ok(()) };
+    let mut all = vec![first, second];
+    for key in keys {
+        all.push(key.map_err(malformed)?);
+    }
+    all.sort_unstable();
+    match all.windows(2).find(|pair| pair[0] == pair[1]) {
+        Some(pair) => Err(malformed(format!("attribute {:?} is there twice", pair[0]))),
+        None => Ok(()),
+    }
+}
+
 fn unescape(raw: &str) -> String {
     quick_xml::escape::unescape(raw).unwrap_or(Cow::Borrowed(raw)).into_owned()
 }
 
-/// Whether `input` is a complete XML document with balanced tags. Reads it
-/// as a stream, so memory use doesn't grow with the number of elements.
+/// Whether `input` is a complete XML document: balanced tags, and no
+/// repeated attributes or undeclared element prefixes. Reads it as a
+/// stream, so memory use doesn't grow with the number of elements.
 pub fn is_well_formed(input: impl std::io::BufRead) -> bool {
-    let mut reader = quick_xml::Reader::from_reader(input);
+    let mut reader = quick_xml::NsReader::from_reader(input);
     let (mut depth, mut roots) = (0u64, 0u64);
     let mut buffer = Vec::new();
     loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(_)) => {
-                roots += u64::from(depth == 0);
-                depth += 1;
+        let Ok((namespace, event)) = reader.read_resolved_event_into(&mut buffer) else {
+            return false;
+        };
+        if let Event::Start(tag) | Event::Empty(tag) = &event {
+            if matches!(namespace, ResolveResult::Unknown(_)) || check_attributes(tag).is_err() {
+                return false;
             }
-            Ok(Event::Empty(_)) => roots += u64::from(depth == 0),
+            roots += u64::from(depth == 0);
+        }
+        match event {
+            Event::Start(_) => depth += 1,
             // The reader itself rejects end tags that don't match.
-            Ok(Event::End(_)) => depth -= 1,
-            Ok(Event::Eof) => return depth == 0 && roots == 1,
-            Ok(_) => {}
-            Err(_) => return false,
+            Event::End(_) => depth -= 1,
+            Event::Eof => return depth == 0 && roots == 1,
+            _ => {}
         }
         buffer.clear();
     }
@@ -570,5 +620,44 @@ mod tests {
     #[test]
     fn escape_drops_characters_xml_cannot_hold() {
         assert_eq!(escape("a\u{0}<b>\u{8}&\"c"), "a&lt;b&gt;&amp;&quot;c");
+    }
+
+    #[test]
+    fn broken_attributes_and_prefixes_are_not_well_formed() {
+        for source in [
+            r#"<a b="1" c="2" b="1"/>"#,
+            r#"<a><b xmlns:x="1" xmlns:x="1"></b></a>"#,
+            r#"<a b="1" c/>"#,
+            r#"<a b=1/>"#,
+        ] {
+            assert!(Tree::parse(source).is_err(), "{source}");
+            assert!(!is_well_formed(source.as_bytes()), "{source}");
+        }
+        assert!(!is_well_formed(&b"<a><x:b/></a>"[..]), "undeclared prefix");
+        assert!(is_well_formed(&br#"<a b="1" x:b="2" xmlns:x="u"><x:c b="1"/></a>"#[..]));
+    }
+
+    #[test]
+    fn a_tag_with_very_many_attributes_is_read_quickly() {
+        let attributes: String = (0..200_000).map(|n| format!(r#" a{n}="""#)).collect();
+        let source = format!(r#"<a xmlns:x="u"{attributes} last="1"/>"#);
+        let started = std::time::Instant::now();
+        let tree = Tree::parse(&source).unwrap();
+        assert_eq!(tree.root().attr("last").as_deref(), Some("1"));
+        assert!(is_well_formed(source.as_bytes()));
+        assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn adapts_markup_to_the_prefixes_in_scope() {
+        let wanted = [("w", "urn:w"), ("p", "urn:p")];
+        let markup = r#"<w:p/><w:p id="1"><w:p>&lt;w:p&gt;</w:p></w:p><w:tbl><w:p/></w:tbl>"#;
+        let tree = Tree::parse(r#"<w:a xmlns:w="urn:w" xmlns:p="urn:p"/>"#).unwrap();
+        assert_eq!(tree.root().adapt(markup, &wanted).unwrap(), markup);
+        let tree = Tree::parse(r#"<w:a xmlns:w="urn:w"/>"#).unwrap();
+        assert_eq!(
+            tree.root().adapt(markup, &wanted).unwrap(),
+            r#"<w:p xmlns:p="urn:p"/><w:p xmlns:p="urn:p" id="1"><w:p>&lt;w:p&gt;</w:p></w:p><w:tbl xmlns:p="urn:p"><w:p/></w:tbl>"#
+        );
     }
 }
