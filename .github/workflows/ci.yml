@@ -51,5 +51,6 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet restore tests/validator --locked-mode
-      - run: cargo run --locked -p xtask -- corpus tests/fixtures/corpus target/validate
-      - run: dotnet run --no-restore -c Release --project tests/validator -- target/validate
+      # Not in target/, which is cached between runs.
+      - run: cargo run --locked -p xtask -- corpus tests/fixtures/corpus "$RUNNER_TEMP/results"
+      - run: dotnet run --no-restore -c Release --project tests/validator -- "$RUNNER_TEMP/results"
