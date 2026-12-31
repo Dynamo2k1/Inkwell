@@ -28,6 +28,7 @@ const MAX_XML_BYTES: usize = 256 << 20;
 /// limits above and still add up to far too much.
 const MAX_TOTAL_BYTES: u64 = 2 << 30;
 const MAX_PARTS: usize = 100_000;
+const BYTE_ORDER_MARK: &str = "\u{feff}";
 /// Windows itself stops at 260 characters by default.
 const MAX_NAME: usize = 1_024;
 
@@ -43,6 +44,8 @@ pub struct Package {
     /// Original parts read so far, which may total `unpack_limit` bytes.
     unpacked: HashSet<String>,
     unpack_limit: u64,
+    /// Parts whose text starts with a byte-order mark.
+    marked: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +79,7 @@ impl Package {
             removed: BTreeSet::new(),
             unpacked: HashSet::new(),
             unpack_limit: MAX_TOTAL_BYTES,
+            marked: HashSet::new(),
         })
     }
 
@@ -107,7 +111,8 @@ impl Package {
         Ok(data)
     }
 
-    /// An XML part's text, without any byte-order mark.
+    /// An XML part's text, without any byte-order mark. [`Self::set`] puts
+    /// the mark back.
     pub fn text(&mut self, name: &str) -> Result<String> {
         let data = self.part(name)?;
         if data.len() > MAX_XML_BYTES {
@@ -115,11 +120,18 @@ impl Package {
         }
         let text = String::from_utf8(data)
             .map_err(|_| OfficeCoreError::Invalid(format!("{name} is not UTF-8")))?;
-        Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+        let Some(rest) = text.strip_prefix(BYTE_ORDER_MARK) else { return Ok(text) };
+        self.marked.insert(name.to_string());
+        Ok(rest.to_string())
     }
 
     pub fn set(&mut self, name: &str, data: impl Into<Vec<u8>>) {
-        self.changed.insert(name.to_string(), data.into());
+        let mut data = data.into();
+        let mark = BYTE_ORDER_MARK.as_bytes();
+        if self.marked.contains(name) && !data.starts_with(mark) {
+            data.splice(0..0, mark.iter().copied());
+        }
+        self.changed.insert(name.to_string(), data);
     }
 
     /// Adds a part and declares its content type.
@@ -634,5 +646,25 @@ mod tests {
         let path = dir.path().join("a");
         write_zip(&path, &[(&"a/".repeat(600), b"x")]);
         assert!(Package::open(&path).is_err());
+    }
+
+    #[test]
+    fn an_edited_part_keeps_its_byte_order_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", "\u{feff}<a/>".as_bytes()), ("b.xml", b"<b/>")]);
+        let mut package = Package::open(&path).unwrap();
+        for name in ["a.xml", "b.xml"] {
+            let text = package.text(name).unwrap();
+            assert!(text.starts_with('<'));
+            package.set(name, text.replace("/>", ">1</>").replace("</>", &format!("</{}>", &name[..1])));
+            // Editing twice must not add a second one.
+            let text = package.text(name).unwrap();
+            package.set(name, text.replace('1', "2"));
+        }
+        package.save().unwrap();
+        let mut saved = Package::open(&path).unwrap();
+        assert_eq!(saved.part("a.xml").unwrap(), "\u{feff}<a>2</a>".as_bytes());
+        assert_eq!(saved.part("b.xml").unwrap(), b"<b>2</b>");
     }
 }
