@@ -23,6 +23,9 @@ pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/rel
 pub(crate) const MAX_PART_BYTES: u64 = 1 << 30;
 /// XML is held in memory as text and parsed, so it gets a lower limit.
 const MAX_XML_BYTES: usize = 256 << 20;
+/// For all the parts one edit reads. Many parts could each stay within the
+/// limits above and still add up to far too much.
+const MAX_TOTAL_BYTES: u64 = 2 << 30;
 
 type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
 
@@ -33,6 +36,9 @@ pub struct Package {
     changed: BTreeMap<String, Vec<u8>>,
     /// Original parts to leave out when saving.
     removed: BTreeSet<String>,
+    /// Original parts read so far, which may total `unpack_limit` bytes.
+    unpacked: HashSet<String>,
+    unpack_limit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +59,14 @@ impl Package {
         if archive.has_overlapping_files()? {
             return Err(OfficeCoreError::Invalid("the file's zip entries overlap".into()));
         }
-        Ok(Self { path, archive, changed: BTreeMap::new(), removed: BTreeSet::new() })
+        Ok(Self {
+            path,
+            archive,
+            changed: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            unpacked: HashSet::new(),
+            unpack_limit: MAX_TOTAL_BYTES,
+        })
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -74,6 +87,12 @@ impl Package {
         entry.take(MAX_PART_BYTES + 1).read_to_end(&mut data)?;
         if data.len() as u64 > MAX_PART_BYTES {
             return Err(OfficeCoreError::Invalid(format!("{name} is too large to edit safely")));
+        }
+        if self.unpacked.insert(name.to_string()) {
+            let left = self.unpack_limit.checked_sub(data.len() as u64);
+            self.unpack_limit = left.ok_or_else(|| {
+                OfficeCoreError::Invalid("the file is too large to edit safely".into())
+            })?;
         }
         Ok(data)
     }
@@ -131,7 +150,7 @@ impl Package {
         let source = self.text(part)?;
         let tree = Tree::parse(&source)?;
         let edits = tree.root().children().filter(unwanted).map(|e| e.replace("")).collect();
-        let edited = xml::apply(&source, edits);
+        let edited = xml::apply(&source, edits)?;
         self.set(part, edited);
         Ok(())
     }
@@ -163,7 +182,7 @@ impl Package {
         let tree = Tree::parse(&source)?;
         let declarations = tree.root().declarations(&[("", namespace)]);
         let entry = entry.replacen(' ', &format!("{declarations} "), 1);
-        let edited = xml::apply(&source, vec![tree.root().append(entry)]);
+        let edited = xml::apply(&source, vec![tree.root().append(entry)])?;
         self.set(part, edited);
         Ok(())
     }
@@ -521,5 +540,19 @@ mod tests {
         let error = package.save().unwrap_err();
         assert!(error.to_string().contains("changed"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    }
+
+    #[test]
+    fn limits_how_much_is_unpacked_in_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", b"<a>12345</a>"), ("b.xml", b"<b/>")]);
+        let mut package = Package::open(&path).unwrap();
+        package.unpack_limit = 14;
+        for _ in 0..3 {
+            package.part("a.xml").expect("reading a part again costs nothing");
+        }
+        let error = package.part("b.xml").unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 }

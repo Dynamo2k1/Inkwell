@@ -271,3 +271,12 @@ fn replacing_text_changes_only_the_parts_that_contain_it() {
     assert!(std::fs::read(&path).unwrap() == before);
     assert!(office_docx::replace_text(&path, "", "x").is_err());
 }
+
+/// Not something Word writes, but a hostile file could contain it.
+#[test]
+fn text_elements_nested_in_each_other_are_left_alone() {
+    let nested = "<w:p><w:r><w:t>old text<w:r><w:t>old text</w:t></w:r></w:t></w:r></w:p>";
+    let (report, body) = replaced(nested, "new");
+    assert_eq!((report.replacements, report.skipped), (1, 1));
+    assert_eq!(body, nested.replace("<w:t>old text</w:t>", &format!("{T}new</w:t>")));
+}

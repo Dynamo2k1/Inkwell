@@ -11,6 +11,8 @@ mod replace;
 use document::Document;
 use office_core::error::{OfficeCoreError, Result};
 use office_core::opc::{CreateSession, ReadHandle};
+use office_core::text::Budget;
+pub use office_core::text::ReplaceReport;
 use office_oxide::docx::write::{DocxWriter, Run};
 use office_oxide::ir::DocumentIR;
 use std::path::Path;
@@ -106,15 +108,6 @@ pub fn append_paragraph(
     document.package.save_new(dest)
 }
 
-/// What [`replace_text`] did.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ReplaceReport {
-    pub replacements: usize,
-    /// Matches left alone because they cross a link, tracked change, field,
-    /// tab or line break, or because Word fills in that text from elsewhere.
-    pub skipped: usize,
-}
-
 /// Replaces text in the body, headers, footers and notes of an existing
 /// `.docx`, in place. Finds text that Word has split into several runs, and
 /// gives the replacement the formatting its match started with. Matching is
@@ -124,10 +117,11 @@ pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result
         return Err(OfficeCoreError::Invalid("the text to find is empty".into()));
     }
     let mut document = Document::open(path)?;
+    let budget = Budget::default();
     let mut total = ReplaceReport::default();
     let mut changed = false;
     for part in document.stories(&["header", "footer", "footnotes", "endnotes"])? {
-        let (report, edited) = replace::replace(&document.package.text(&part)?, find, replace)?;
+        let (report, edited) = replace::replace(&document.package.text(&part)?, find, replace, &budget)?;
         total.replacements += report.replacements;
         total.skipped += report.skipped;
         if let Some(edited) = edited {

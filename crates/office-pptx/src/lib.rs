@@ -1,17 +1,19 @@
 //! Read/create/edit surface for `.pptx`.
 //!
-//! Reading and creating go through `office_oxide`. Structural edits patch
-//! the original package instead (see [`office_core::package`]): new slides
-//! use the deck's own layouts, and existing slides are never rewritten.
+//! Reading and creating go through `office_oxide`. Edits patch the
+//! original package instead (see [`office_core::package`]): new slides use
+//! the deck's own layouts, and other slides are never rewritten.
 
 mod deck;
 mod markup;
+mod replace;
 
 use deck::Deck;
-use office_core::error::Result;
-use office_core::opc::{CreateSession, EditSession, ReadHandle};
+use office_core::error::{OfficeCoreError, Result};
+use office_core::opc::{CreateSession, ReadHandle};
+use office_core::text::Budget;
+pub use office_core::text::ReplaceReport;
 use office_oxide::ir::DocumentIR;
-use office_oxide::pptx::edit::EditablePptx;
 use office_oxide::pptx::write::PptxWriter;
 use std::path::Path;
 
@@ -122,13 +124,31 @@ pub fn set_notes(
     deck.package.save_new(dest)
 }
 
-/// Run-aware find/replace on an existing `.pptx`, in place, under the
-/// mandatory part-list-diff assertion. Returns the number of
-/// replacements made.
-pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result<usize> {
-    let path = path.as_ref();
-    let mut session = EditSession::<EditablePptx>::open(path, |p| Ok(EditablePptx::open(p)?))?;
-    let count = session.editor_mut().replace_text(find, replace);
-    session.save(path, |editor, dest| Ok(editor.save(dest)?))?;
-    Ok(count)
+/// Replaces text on the slides and in the speaker notes of an existing
+/// `.pptx`, in place. Finds text that is split into several runs, and gives
+/// the replacement the formatting its match started with. Matching is
+/// case-sensitive. Without a match the file isn't written at all.
+///
+/// Text in charts, SmartArt, layouts and masters is not searched.
+pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result<ReplaceReport> {
+    if find.is_empty() {
+        return Err(OfficeCoreError::Invalid("the text to find is empty".into()));
+    }
+    let mut deck = Deck::open(path)?;
+    let budget = Budget::default();
+    let mut total = ReplaceReport::default();
+    let mut changed = false;
+    for part in deck.slides_and_notes()? {
+        let (report, edited) = replace::replace(&deck.package.text(&part)?, find, replace, &budget)?;
+        total.replacements += report.replacements;
+        total.skipped += report.skipped;
+        if let Some(edited) = edited {
+            deck.package.set(&part, edited);
+            changed = true;
+        }
+    }
+    if changed {
+        deck.package.save()?;
+    }
+    Ok(total)
 }

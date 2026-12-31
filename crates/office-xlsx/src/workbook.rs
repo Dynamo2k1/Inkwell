@@ -139,7 +139,7 @@ impl Workbook {
                 }
             }
         };
-        let edited = xml::apply(&source, vec![edit]);
+        let edited = xml::apply(&source, vec![edit])?;
         self.package.set(&self.part, edited);
         Ok(())
     }

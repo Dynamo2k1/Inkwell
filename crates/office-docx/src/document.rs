@@ -72,7 +72,7 @@ impl Document {
             Some(section) => section.insert_before(blocks),
             None => body.append(blocks),
         };
-        let edited = xml::apply(&source, vec![edit]);
+        let edited = xml::apply(&source, vec![edit])?;
         self.package.set(&self.part, edited);
         Ok(())
     }

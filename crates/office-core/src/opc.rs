@@ -1,14 +1,10 @@
-//! Thin adapter over `office_oxide`, plus the save-time fidelity guarantee.
+//! Reading and creating files through `office_oxide`, and the staged saves
+//! that every write in this workspace ends with.
 //!
-//! Format crates (`office-docx`, `office-xlsx`, `office-pptx`) never call
-//! `office_oxide` types directly — they go through [`EditSession`] and
-//! [`ReadHandle`] here, so office_oxide can be swapped out later without
-//! touching them, and so every save path gets the diff assertion for free
-//! instead of each format crate having to remember to apply it.
+//! Format crates read through [`ReadHandle`] and create through
+//! [`CreateSession`]. Edits go through [`crate::package::Package`].
 
-use crate::diff::{self, PartMap};
 use crate::error::{OfficeCoreError, Result};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// A read-only handle on an existing document of any supported format.
@@ -52,81 +48,8 @@ impl ReadHandle {
     }
 }
 
-/// An in-progress edit of an existing OOXML file: snapshots the part list
-/// at open time, hands the caller a mutation closure against office_oxide's
-/// real editor type, and enforces [`diff::assert_save_preserved_fidelity`]
-/// before reporting success — this is the single chokepoint every edit
-/// path in this workspace goes through.
-///
-/// `E` is whichever office_oxide editor type applies (`EditableDocx`,
-/// `EditableXlsx`, `EditablePptx`); `open_editor`/`do_save` are injected so
-/// this struct stays format-agnostic.
-pub struct EditSession<E> {
-    source_path: PathBuf,
-    before: PartMap,
-    editor: E,
-    explicitly_removed: HashSet<String>,
-}
-
-impl<E> EditSession<E> {
-    /// Opens `path` for editing. `open_editor` must construct the
-    /// office_oxide editor (e.g. `|p| EditableDocx::open(p)`) — injected
-    /// rather than hardcoded so this one struct serves docx/xlsx/pptx.
-    pub fn open(
-        path: impl AsRef<Path>,
-        open_editor: impl FnOnce(&Path) -> office_oxide::Result<E>,
-    ) -> Result<Self> {
-        let source_path = path.as_ref().to_path_buf();
-        let before = diff::snapshot(&source_path)?;
-        let editor = open_editor(&source_path)?;
-        Ok(Self { source_path, before, editor, explicitly_removed: HashSet::new() })
-    }
-
-    /// Direct access to the office_oxide editor for format-specific
-    /// mutation methods (`replace_text`, `set_cell`, ...).
-    pub fn editor_mut(&mut self) -> &mut E {
-        &mut self.editor
-    }
-
-    pub fn editor(&self) -> &E {
-        &self.editor
-    }
-
-    /// Call before `save` when a mutation deliberately drops a part (e.g.
-    /// deleting an image), so the diff assertion doesn't treat an
-    /// intentional removal as a bug.
-    pub fn mark_explicitly_removed(&mut self, part_name: impl Into<String>) {
-        self.explicitly_removed.insert(part_name.into());
-    }
-
-    /// Saves to `dest` (which may equal the original path) via `do_save`.
-    /// The result is written beside `dest` and must pass the mandatory
-    /// fidelity assertion before it replaces `dest`, so a rejected save
-    /// leaves the existing file untouched.
-    pub fn save(
-        &self,
-        dest: impl AsRef<Path>,
-        do_save: impl FnOnce(&E, &Path) -> office_oxide::Result<()>,
-    ) -> Result<()> {
-        let staged = StagedFile::new(dest.as_ref())?;
-        do_save(&self.editor, staged.path())?;
-        let after = diff::snapshot(staged.path())?;
-        diff::assert_save_preserved_fidelity(&self.before, &after, &self.explicitly_removed)?;
-        staged.replace()
-    }
-
-    pub fn source_path(&self) -> &Path {
-        &self.source_path
-    }
-}
-
-/// A from-scratch document being built with one of office_oxide's writer
-/// types (`DocxWriter`, `XlsxWriter`, pptx's slide-data API). There is no
-/// "before" snapshot for creation — nothing existed to lose — so this is
-/// a much thinner wrapper than [`EditSession`], mainly here so format
-/// crates have one consistent `office-core::opc` entry point for both
-/// create and edit instead of reaching into `office_oxide` directly for
-/// one and `office-core` for the other.
+/// A new document being built with one of office_oxide's writer types.
+/// Nothing existed before, so there is nothing to compare the result with.
 pub struct CreateSession<W> {
     writer: W,
 }

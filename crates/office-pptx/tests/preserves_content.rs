@@ -177,3 +177,53 @@ fn oversized_lists_are_handled_quickly() {
     let presentation = text(&parts(&dest)["ppt/presentation.xml"]);
     assert!(presentation.contains(&format!(r#"<p:sldId id="{}" "#, 256 + COUNT)));
 }
+
+#[test]
+fn replacing_text_changes_only_the_slides_that_contain_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deck.pptx");
+    let shape = |id: u32, paragraph: &str| {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="s"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>{paragraph}</p:txBody></p:sp>"#
+        )
+    };
+    let split = shape(90, r#"<a:p><a:r><a:rPr b="1"/><a:t>old</a:t></a:r><a:r><a:t> text &amp; more</a:t></a:r></a:p>"#);
+    let crossing = shape(91, r#"<a:p><a:r><a:t>old </a:t></a:r><a:fld id="{0}" type="slidenum"><a:t>text</a:t></a:fld></a:p>"#);
+    let first = dir.path().join("first.pptx");
+    let notes = SlideSpec { notes: Some("say old text".into()), ..Default::default() };
+    office_pptx::add_slide(fixture("pptx_h2non_sample.pptx"), &first, notes).unwrap();
+    let mut package = office_core::package::Package::open(&first).unwrap();
+    let slide = package.text("ppt/slides/slide1.xml").unwrap();
+    package.set("ppt/slides/slide1.xml", slide.replace("</p:spTree>", &format!("{split}{crossing}</p:spTree>")));
+    package.save_new(&path).unwrap();
+
+    let before = parts(&path);
+    let report = office_pptx::replace_text(&path, "old text", "new\nline").unwrap();
+    assert_eq!(report, office_core::text::ReplaceReport { replacements: 2, skipped: 1 });
+    let after = parts(&path);
+    let changed: Vec<_> = before.keys().filter(|name| before.get(*name) != after.get(*name)).collect();
+    assert_eq!(changed, ["ppt/notesSlides/notesSlide1.xml", "ppt/slides/slide1.xml"]);
+    assert_eq!(before.len(), after.len());
+
+    // A line break sits between runs in a slide, each with its formatting.
+    let slide = text(&after["ppt/slides/slide1.xml"]);
+    let bold = r#"<a:rPr b="1"/>"#;
+    let expected = format!(
+        "<a:p><a:r>{bold}<a:t>new</a:t></a:r><a:br>{bold}</a:br><a:r>{bold}<a:t>line</a:t></a:r><a:r><a:t> &amp; more</a:t></a:r></a:p>"
+    );
+    assert!(slide.contains(&expected), "{slide}");
+    assert!(slide.contains(&crossing), "{slide}");
+}
+
+#[test]
+fn nested_text_elements_do_not_crash_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deck.pptx");
+    let mut package = office_core::package::Package::open(fixture("pptx_h2non_sample.pptx")).unwrap();
+    let slide = package.text("ppt/slides/slide1.xml").unwrap();
+    let nested = "<a:p><a:r><a:t>old<a:p><a:r><a:t>old</a:t></a:r></a:p></a:t></a:r></a:p>";
+    package.set("ppt/slides/slide1.xml", slide.replacen("</a:p>", &format!("</a:p>{nested}"), 1));
+    package.save_new(&path).unwrap();
+    let report = office_pptx::replace_text(&path, "old", "new").unwrap();
+    assert_eq!((report.replacements, report.skipped), (1, 1));
+}

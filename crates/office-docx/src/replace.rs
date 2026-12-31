@@ -1,43 +1,12 @@
 //! Find and replace in one part of a document.
-//!
-//! Word splits text into runs wherever formatting, spelling marks or edit
-//! history change, so a phrase is often spread over several `w:t` elements.
-//! They are searched as one text, up to the next thing that separates them.
 
-use crate::ReplaceReport;
 use crate::markup::W;
 use office_core::error::Result;
-use office_core::xml::{self, Edit, Element, Tree, escape};
+use office_core::text::{Budget, Paragraph, ReplaceReport, Segment, Style, covers, is_plain, spans};
+use office_core::xml::{self, Element, Tree, escape};
 use std::ops::Range;
 
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
-
-/// Text elements next to each other, all in the same container.
-type Segment<'t> = Vec<(Element<'t>, String)>;
-
-struct Paragraph<'t> {
-    segments: Vec<Segment<'t>>,
-    /// What a reader sees, including the text that can't be edited.
-    visible: String,
-}
-
-/// The spans of the outermost elements that match, in document order.
-fn spans(root: Element, matches: impl Fn(&Element) -> bool) -> Vec<Range<usize>> {
-    let mut found: Vec<Range<usize>> = Vec::new();
-    for element in root.descendants() {
-        let covered = found.last().is_some_and(|last| element.span().start < last.end);
-        if !covered && matches(&element) {
-            found.push(element.span());
-        }
-    }
-    found
-}
-
-fn covers(spans: &[Range<usize>], element: Element) -> bool {
-    let start = element.span().start;
-    let after = spans.partition_point(|span| span.start <= start);
-    after > 0 && start < spans[after - 1].end
-}
 
 /// Splits a paragraph where a replacement couldn't cross: at links, tracked
 /// changes, fields, notes, pictures, tabs and line breaks. Text in `bound`
@@ -70,7 +39,7 @@ fn read<'t>(paragraph: Element<'t>, bound: &[Range<usize>]) -> Paragraph<'t> {
         if is("t") {
             let text = element.text();
             visible += &text;
-            if !covers(bound, element) {
+            if is_plain(element) && !covers(bound, element) {
                 segments.last_mut().unwrap().push((element, text));
             }
         } else if is("tab") {
@@ -90,40 +59,14 @@ fn replacement(text: &str, prefix: &str) -> String {
     escape(&text).replace('\t', &split("tab")).replace('\n', &split("br"))
 }
 
-/// Replaces every match in one segment and returns how many there were.
-fn replace_in(segment: &Segment, find: &str, with: &str, edits: &mut Vec<Edit>) -> usize {
-    let joined: String = segment.iter().map(|(_, text)| text.as_str()).collect();
-    let matches: Vec<Range<usize>> =
-        joined.match_indices(find).map(|(at, _)| at..at + find.len()).collect();
-    let mut start = 0;
-    for (element, text) in segment {
-        let end = start + text.len();
-        let first = matches.partition_point(|m| m.end <= start);
-        let touching: Vec<_> = matches[first..].iter().take_while(|m| m.start < end).collect();
-        if !touching.is_empty() {
-            let prefix = element.qualified_name().strip_suffix('t').unwrap_or_default();
-            let open = format!(r#"<{prefix}t xml:space="preserve">"#);
-            let close = format!("</{prefix}t>");
-            let (mut markup, mut position) = (open.clone(), start);
-            for found in touching {
-                if found.start >= start {
-                    markup += &escape(&joined[position..found.start]);
-                    // It goes where the match starts, and so looks like that.
-                    markup += &replacement(with, prefix);
-                }
-                position = found.end.min(end);
-            }
-            markup += &(escape(&joined[position..end]) + &close);
-            edits.push(element.replace(markup.replace(&(open + &close), "")));
-        }
-        start = end;
-    }
-    matches.len()
-}
-
 /// Replaces `find` throughout a part. Returns the new source if anything
 /// changed.
-pub fn replace(source: &str, find: &str, with: &str) -> Result<(ReplaceReport, Option<String>)> {
+pub fn replace(
+    source: &str,
+    find: &str,
+    with: &str,
+    budget: &Budget,
+) -> Result<(ReplaceReport, Option<String>)> {
     let tree = Tree::parse(source)?;
     let root = tree.root();
     let bound = spans(root, |e| {
@@ -133,19 +76,38 @@ pub fn replace(source: &str, find: &str, with: &str) -> Result<(ReplaceReport, O
     // counted as separate matches.
     let copies = spans(root, |e| e.is(MC, "Fallback"));
 
+    let inside = |t: Element| {
+        replacement(with, t.qualified_name().strip_suffix('t').unwrap_or_default())
+    };
+    let attributes = r#" xml:space="preserve""#;
+    let style = Style { attributes, drop_empty: true, budget, replacement: &inside };
     let mut report = ReplaceReport::default();
     let mut edits = Vec::new();
     for element in root.descendants().filter(|e| e.is(W, "p")) {
-        let paragraph = read(element, &bound);
-        let mut replaced = 0;
-        for segment in &paragraph.segments {
-            replaced += replace_in(segment, find, with, &mut edits);
-        }
+        let found = read(element, &bound).replace(find, &style, &mut edits)?;
         if !covers(&copies, element) {
-            report.replacements += replaced;
-            report.skipped += paragraph.visible.matches(find).count().saturating_sub(replaced);
+            report.replacements += found.replacements;
+            report.skipped += found.skipped;
         }
     }
-    let edited = (!edits.is_empty()).then(|| xml::apply(source, edits));
+    let edited = if edits.is_empty() { None } else { Some(xml::apply(source, edits)?) };
     Ok((report, edited))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replacement_that_would_not_fit_in_memory_is_refused() {
+        let source = format!(
+            r#"<w:body xmlns:w="{W}"><w:p><w:r><w:t>aaaaaaaaaa</w:t></w:r></w:p></w:body>"#
+        );
+        let with = "b".repeat(100);
+        assert!(replace(&source, "a", &with, &Budget::new(1_000)).is_ok());
+        assert!(replace(&source, "a", &with, &Budget::new(999)).is_err());
+        let shared = Budget::new(1_500);
+        assert!(replace(&source, "a", &with, &shared).is_ok());
+        assert!(replace(&source, "a", &with, &shared).is_err(), "counted across parts");
+    }
 }

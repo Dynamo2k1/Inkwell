@@ -1,25 +1,9 @@
-//! `office-mcp`: the MCP server for office-rs. Replaces `office-docs-mcp`.
+//! `office-mcp`: the MCP server for Inkwell.
 //!
-//! Tool surface and conventions follow the approved office-rs plan:
-//! `_create` tools fail if the destination already exists (the
-//! office-docs-mcp convention this workspace keeps); success responses
-//! are a plain JSON object with a `path` field plus a summary; failures
-//! surface office-core's real error text (including part-list-diff
-//! fidelity failures) rather than a generic message.
-//!
-//! Three tools from the original plan's table are deliberately NOT
-//! present: `xlsx_add_sheet`, `xlsx_set_formatting`, `xlsx_freeze_panes`
-//! as *edit-an-existing-file* operations. Verified against
-//! `office_oxide` v0.1.15's real public API while implementing
-//! `office-xlsx`: its `EditableXlsx` type only supports setting
-//! individual cell values on a sheet that already exists — adding
-//! sheets, setting column/cell formatting, and freeze panes are only
-//! possible while *creating* a new workbook via `XlsxWriter`, which
-//! `xlsx_create` already exposes in full. Freeze panes specifically has
-//! no write support anywhere in `office_oxide` at all, creation
-//! included. Advertising tools that silently no-op or error on every
-//! call would be the exact kind of dishonesty this project exists to
-//! avoid, so they are omitted rather than stubbed.
+//! `_create` tools, and edits that take a `dest`, fail if the destination
+//! exists. Results are a JSON object with a `path` and a short summary;
+//! failures carry the real error text. Operations the format crates can't
+//! do yet have no tool, rather than one that fails or does nothing.
 
 use anyhow::anyhow;
 use base64::Engine;
@@ -38,6 +22,18 @@ fn ok_json(value: serde_json::Value) -> CallToolResult {
 
 fn error_result(message: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(json!({ "error": message.to_string() }).to_string())])
+}
+
+fn replace_result(path: &str, report: office_core::text::ReplaceReport) -> CallToolResult {
+    let mut result = json!({ "path": path, "replacements": report.replacements });
+    if report.skipped > 0 {
+        result["skipped"] = json!(report.skipped);
+        result["note"] = json!(
+            "Skipped matches cross a link, tracked change, field, tab or line break, or are \
+             filled in by Office itself. They were left as they were."
+        );
+    }
+    ok_json(result)
 }
 
 fn parse_image_format(s: &str) -> Result<office_oxide::ir::ImageFormat, String> {
@@ -260,7 +256,7 @@ struct OfficeMcp;
 
 #[tool_router]
 impl OfficeMcp {
-    #[tool(description = "Inspect any supported Office file: format, zip part list, core properties. Also the debug tool for understanding a part-list-diff fidelity failure.")]
+    #[tool(description = "Inspect any supported Office file: format, zip part list, core properties. Useful for finding out why an edit was refused.")]
     async fn office_inspect(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
         match office_core::opc::ReadHandle::open(&args.path) {
             Ok(handle) => {
@@ -321,17 +317,15 @@ impl OfficeMcp {
     #[tool(description = "Find and replace text in an existing .docx, in place: body, tables, text boxes, headers, footers and notes. Case-sensitive. Finds text that Word has split into differently formatted pieces; the replacement takes the formatting its match started with. Returns how many matches were replaced and how many had to be skipped. Changes are not tracked.")]
     async fn docx_replace_text(&self, Parameters(args): Parameters<ReplaceTextArgs>) -> CallToolResult {
         match office_docx::replace_text(&args.path, &args.find, &args.replace) {
-            Ok(report) => {
-                let mut result = json!({ "path": args.path, "replacements": report.replacements });
-                if report.skipped > 0 {
-                    result["skipped"] = json!(report.skipped);
-                    result["note"] = json!(
-                        "Skipped matches cross a link, tracked change, field, tab or line break, \
-                         or are filled in by Word from elsewhere. They were left as they were."
-                    );
-                }
-                ok_json(result)
-            }
+            Ok(report) => replace_result(&args.path, report),
+            Err(e) => error_result(e),
+        }
+    }
+
+    #[tool(description = "Find and replace text in an existing .pptx, in place: every slide, including tables, and the speaker notes. Case-sensitive. Finds text that is split into differently formatted pieces; the replacement takes the formatting its match started with. Returns how many matches were replaced and how many had to be skipped. Text in charts and SmartArt is not searched.")]
+    async fn pptx_replace_text(&self, Parameters(args): Parameters<ReplaceTextArgs>) -> CallToolResult {
+        match office_pptx::replace_text(&args.path, &args.find, &args.replace) {
+            Ok(report) => replace_result(&args.path, report),
             Err(e) => error_result(e),
         }
     }
@@ -370,7 +364,7 @@ impl OfficeMcp {
         }
     }
 
-    #[tool(description = "Create a new .xlsx with one or more sheets, each with cell values and optional per-cell styling. Fails if the path already exists. This is the only office-rs tool that can add multiple sheets or set per-cell formatting — office_oxide's edit API for an already-existing workbook only supports setting individual cell values (see xlsx_write_cells); it has no sheet-add, formatting, or freeze-pane support at all for existing files, and no freeze-pane support in any mode.")]
+    #[tool(description = "Create a new .xlsx with one or more sheets, each with cell values and optional per-cell styling. Fails if the path already exists. Sheets and formatting can only be set here: xlsx_write_cells changes values in an existing workbook, nothing else.")]
     async fn xlsx_create(&self, Parameters(args): Parameters<XlsxCreateArgs>) -> CallToolResult {
         let sheets: Vec<office_xlsx::SheetSpec> = args
             .sheets

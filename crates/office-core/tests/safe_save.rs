@@ -1,7 +1,7 @@
 //! A save that fails must leave the user's file exactly as it was.
 
-use office_core::error::OfficeCoreError;
-use office_core::opc::{CreateSession, EditSession};
+use office_core::opc::CreateSession;
+use office_core::package::Package;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +15,6 @@ fn write_zip(path: &Path, parts: &[(&str, &[u8])]) {
 }
 
 const ORIGINAL: &[(&str, &[u8])] = &[("a.xml", b"<a/>"), ("b.bin", b"precious")];
-const EDITED: &[(&str, &[u8])] = &[("a.xml", b"<a>new</a>"), ("b.bin", b"precious")];
-const LOSSY: &[(&str, &[u8])] = &[("a.xml", b"<a>new</a>")];
 
 fn original_in(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("doc.docx");
@@ -33,21 +31,23 @@ fn file_names(dir: &tempfile::TempDir) -> Vec<String> {
     names
 }
 
+fn edited(path: &Path) -> Package {
+    let mut package = Package::open(path).unwrap();
+    package.set("a.xml", "<a>new</a>");
+    package
+}
+
 #[test]
 fn rejected_edit_leaves_the_original_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = original_in(&dir);
     let before = std::fs::read(&path).unwrap();
 
-    let session = EditSession::open(&path, |_| Ok(())).unwrap();
-    let err = session
-        .save(&path, |_, dest| {
-            write_zip(dest, LOSSY);
-            Ok(())
-        })
-        .unwrap_err();
+    let mut package = edited(&path);
+    package.set("a.xml", "<a>not closed");
+    let error = package.save().unwrap_err();
 
-    assert!(matches!(err, OfficeCoreError::PartLoss { .. }), "got {err}");
+    assert!(error.to_string().contains("a.xml"), "got {error}");
     assert_eq!(std::fs::read(&path).unwrap(), before, "original was overwritten");
     assert_eq!(file_names(&dir), ["doc.docx"], "temporary file left behind");
 }
@@ -56,17 +56,11 @@ fn rejected_edit_leaves_the_original_untouched() {
 fn accepted_edit_replaces_the_original() {
     let dir = tempfile::tempdir().unwrap();
     let path = original_in(&dir);
+    edited(&path).save().unwrap();
 
-    let session = EditSession::open(&path, |_| Ok(())).unwrap();
-    session
-        .save(&path, |_, dest| {
-            write_zip(dest, EDITED);
-            Ok(())
-        })
-        .unwrap();
-
-    let parts = office_core::diff::snapshot(&path).unwrap();
-    assert_eq!(parts["a.xml"].size, 10);
+    let mut saved = Package::open(&path).unwrap();
+    assert_eq!(saved.text("a.xml").unwrap(), "<a>new</a>");
+    assert_eq!(saved.part("b.bin").unwrap(), b"precious");
     assert_eq!(file_names(&dir), ["doc.docx"]);
 }
 
@@ -94,18 +88,9 @@ fn edit_keeps_symlink_and_permissions() {
     let link = dir.path().join("link.docx");
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
-    // Replaces the path it is given, as office_oxide's own atomic save does.
-    let session = EditSession::open(&link, |_| Ok(())).unwrap();
-    session
-        .save(&link, |_, dest| {
-            let tmp = dest.with_extension("inner");
-            write_zip(&tmp, EDITED);
-            std::fs::rename(&tmp, dest).unwrap();
-            Ok(())
-        })
-        .unwrap();
+    edited(&link).save().unwrap();
 
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "symlink was replaced");
-    assert_eq!(office_core::diff::snapshot(&real).unwrap()["a.xml"].size, 10);
+    assert_eq!(Package::open(&real).unwrap().text("a.xml").unwrap(), "<a>new</a>");
     assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
 }

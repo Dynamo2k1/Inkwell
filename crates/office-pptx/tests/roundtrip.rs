@@ -127,8 +127,8 @@ fn replace_text_preserves_all_parts() {
     .unwrap();
 
     let before_parts = list_zip_parts(&dest);
-    let count = office_pptx::replace_text(&dest, "Quarterly Results", "Annual Results").unwrap();
-    assert_eq!(count, 1);
+    let report = office_pptx::replace_text(&dest, "Quarterly Results", "Annual Results").unwrap();
+    assert_eq!(report.replacements, 1);
     let after_parts = list_zip_parts(&dest);
     assert_eq!(before_parts, after_parts, "replace_text must not add or drop any zip part");
 

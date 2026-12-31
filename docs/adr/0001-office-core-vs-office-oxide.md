@@ -27,7 +27,10 @@ open, specific silent-content-loss bugs:
 Each of these is "save() returns `Ok(())`, but the content is gone" — not a crash, not a
 reported error. That failure shape is exactly what office-rs exists to not repeat.
 
-## Decision
+## Decision (original)
+
+*Reading and creating files still work this way. Edits don't any more: `EditSession` and the
+part-list check described here were replaced in December 2026, as explained further down.*
 
 `office-core` wraps `office_oxide` for the ordinary happy path (`office_core::opc::ReadHandle`
 for reads, `office_core::opc::CreateSession`/`EditSession` for writes/edits), and enforces a
@@ -57,32 +60,21 @@ and the format crates' public APIs, since re-wrapping every one of them would be
 for no fidelity benefit; the boundary that matters is "never call `office_oxide::docx::write`
 etc. directly outside `office-core`'s `opc` module," which holds.)
 
-## Known, stated-plainly gap
+## The original gap, now closed
 
-The part-list diff only catches a part **vanishing**. If office_oxide silently truncates content
-*inside* a part it still writes — e.g. dropping paragraphs from `document.xml` while still
-emitting a valid, present `document.xml` (exactly issue #230's pattern: 84% content loss, no
-error) — the part-list diff alone sees nothing wrong, because the part name is still there.
+The first version compared part lists before and after a save. That only caught a part
+**vanishing**, not content lost *inside* a part, and it accepted anything office_oxide rewrote on
+the way. Edits no longer go through office_oxide at all (see below), so that check has been
+removed: a save now has to match what was intended exactly, byte for byte.
 
-The secondary check (`assert_no_suspicious_shrinkage`) catches the grossest form of this: a part
-shrinking to zero bytes, or XML that was well-formed becoming non-well-formed. It does **not**
-prove fidelity was preserved — a part can be legitimately, correctly rewritten with real,
-different content, and this check says nothing meaningful about that case. It exists only to
-catch gross truncation matching the #230 failure shape, not to replace semantic diffing.
-
-A real fix for the general case would require a semantic diff against the IR (counting
-paragraphs/runs/table cells before and after an edit that should not have removed them) — not
-built in Phase 0. If a future fidelity regression surfaces that this gap would have caught, that
-is the trigger to build it, not a surprise.
-
-## Structural edits patch the package (revised December 2026)
+## Edits patch the package (revised December 2026)
 
 `office_oxide`'s edit types only replace text; they cannot insert paragraphs, tables, images or
 slides, and its `EditablePackage` cannot add relationships or content types. Phase 0 worked around
 this by rebuilding the file from the IR. That silently dropped headings, bullets, images, themes,
 numbering and settings, and because a rebuild counted as a new file, the save check never ran.
 
-Structural docx and pptx edits now go through `office_core::package::Package`:
+Every edit now goes through `office_core::package::Package`, find and replace included:
 
 - Untouched parts are copied still compressed, so they are identical by construction, including
   parts nothing here understands.
@@ -110,11 +102,9 @@ v0.1.15 can't write freeze panes even in a new workbook.
 
 ## Consequences
 
-- Every save path in office-rs is provably no-worse than silent — a part-list-diff failure is a
-  hard error surfaced to the MCP caller, never swallowed.
-- The MCP tool surface is honest about what it can and cannot do per format, rather than
-  advertising operations that silently no-op (see `office-mcp/src/main.rs`'s module doc for the
-  three tools from the original plan's table that do not exist, and why).
-- Later features build on `office_core::package` and `diff` without changing this guarantee.
+- A save that isn't exactly what was intended is an error for the MCP caller, and the original file
+  stays as it was. So is a save over a file that something else changed in the meantime.
+- Operations the format crates can't do have no tool, rather than one that silently does nothing.
+- Later features build on `office_core::package` without changing this guarantee.
   Embedded packages, VML images and OLE objects need no special handling in structural edits,
   because untouched parts are always copied as they are.

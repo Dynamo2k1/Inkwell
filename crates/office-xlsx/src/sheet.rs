@@ -230,7 +230,7 @@ pub fn write(source: &str, writes: &Writes) -> Result<Written> {
             edits.push(dimension.set_attr("ref", Some(&new.to_string())));
         }
     }
-    Ok(Written { source: xml::apply(source, edits), removed_formula: removed.any })
+    Ok(Written { source: xml::apply(source, edits)?, removed_formula: removed.any })
 }
 
 /// Writes to a row that exists. Returns the cells that were added.

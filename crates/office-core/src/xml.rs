@@ -246,6 +246,11 @@ impl<'t> Element<'t> {
         self.node().span.clone()
     }
 
+    /// The element as written, tags included.
+    pub fn outer_xml(&self) -> &'t str {
+        &self.tree.source[self.span()]
+    }
+
     /// The markup between the element's tags.
     pub fn inner_xml(&self) -> &'t str {
         &self.tree.source[self.node().inner.clone()]
@@ -405,19 +410,22 @@ pub struct Edit {
     markup: String,
 }
 
-/// Applies edits that were all computed against `source`.
-pub fn apply(source: &str, mut edits: Vec<Edit>) -> String {
+/// Applies edits that were all computed against `source`. They must not
+/// overlap; a strangely nested document can lead to edits that do.
+pub fn apply(source: &str, mut edits: Vec<Edit>) -> Result<String> {
     edits.sort_by_key(|e| (e.range.start, e.range.end));
     let mut out = String::with_capacity(source.len() + edits.iter().map(|e| e.markup.len()).sum::<usize>());
     let mut position = 0;
     for edit in edits {
-        assert!(edit.range.start >= position, "overlapping edits");
+        if edit.range.start < position {
+            return Err(malformed("elements are nested in a way that can't be edited"));
+        }
         out.push_str(&source[position..edit.range.start]);
         out.push_str(&edit.markup);
         position = edit.range.end;
     }
     out.push_str(&source[position..]);
-    out
+    Ok(out)
 }
 
 fn unescape(raw: &str) -> String {
@@ -477,12 +485,19 @@ mod tests {
     fn edits_leave_the_rest_of_the_source_alone() {
         let tree = Tree::parse(DOC).unwrap();
         let (b, c) = (tree.root().child("urn:x", "b").unwrap(), tree.root().child("urn:x", "c").unwrap());
-        let edited = apply(DOC, vec![c.append("!"), b.append("<x:new/>")]);
+        let edited = apply(DOC, vec![c.append("!"), b.append("<x:new/>")]).unwrap();
         let expected = DOC
             .replace(r#"note="1 > 0"/>"#, r#"note="1 > 0"><x:new/></x:b>"#)
             .replace("t</x:c>", "t!</x:c>");
         assert_eq!(edited, expected);
         Tree::parse(&edited).unwrap();
+    }
+
+    #[test]
+    fn refuses_edits_that_overlap() {
+        let tree = Tree::parse(DOC).unwrap();
+        let b = tree.root().child("urn:x", "b").unwrap();
+        assert!(apply(DOC, vec![tree.root().replace(""), b.replace("")]).is_err());
     }
 
     #[test]
@@ -508,7 +523,7 @@ mod tests {
     fn sets_and_removes_attributes_in_place() {
         let tree = Tree::parse(DOC).unwrap();
         let b = tree.root().child("urn:x", "b").unwrap();
-        let edit = |name, value| apply(DOC, vec![b.set_attr(name, value)]);
+        let edit = |name, value| apply(DOC, vec![b.set_attr(name, value)]).unwrap();
         assert_eq!(edit("note", Some("<")), DOC.replace("1 > 0", "&lt;"));
         assert_eq!(edit("note", None), DOC.replace(r#" note="1 > 0""#, ""));
         assert_eq!(edit("new", Some("1")), DOC.replace("<x:b ", r#"<x:b new="1" "#));

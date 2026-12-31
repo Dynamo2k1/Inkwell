@@ -4,9 +4,8 @@
 
 Inkwell is an MCP server (binary name `office-mcp`) that replaces `office-docs-mcp`. It wraps
 [`office_oxide`](https://crates.io/crates/office_oxide) and adds one guarantee office_oxide alone
-doesn't have: **edits are checked, and untouched content stays untouched.** Structural docx and
-pptx edits, and xlsx cell writes, patch the original file: every part the edit doesn't need is copied across still
-compressed, byte for byte. The result is written to a temporary file and re-read, and it only
+doesn't have: **edits are checked, and untouched content stays untouched.** Every edit patches the
+original file: each part the edit doesn't need is copied across still compressed, byte for byte. The result is written to a temporary file and re-read, and it only
 goes into place if nothing was lost. A failed edit leaves your original exactly as it was.
 
 ## What it actually does
@@ -19,9 +18,9 @@ handler — see "Known limitations" below before you rely on it for anything out
 | `office_inspect` | Format, zip part list, core properties — the debug tool for a fidelity failure |
 | `docx_read` / `docx_create` / `docx_append_paragraph` / `docx_replace_text` / `docx_insert_table` / `docx_insert_image` | Full docx surface |
 | `xlsx_read` / `xlsx_create` / `xlsx_write_cells` | xlsx surface (see limitations — no sheet-add/formatting/freeze-panes on an existing file) |
-| `pptx_read` / `pptx_create` / `pptx_add_slide` / `pptx_insert_image` / `pptx_insert_table` / `pptx_set_notes` | Full pptx surface |
+| `pptx_read` / `pptx_create` / `pptx_replace_text` / `pptx_add_slide` / `pptx_insert_image` / `pptx_insert_table` / `pptx_set_notes` | Full pptx surface |
 
-All 16 tools are verified over real MCP stdio JSON-RPC (`initialize` → `tools/list` →
+The tools are verified over real MCP stdio JSON-RPC (`initialize` → `tools/list` →
 `tools/call`), not just at the Rust function level — including the three deliberate error paths
 (`_create` refusing to overwrite, writing to a nonexistent sheet, setting notes on a nonexistent
 slide).
@@ -40,7 +39,11 @@ slide).
 - **Formula results are not recalculated.** After a cell write, Excel does that when it opens the
   file; until then, reading the file can return old results. The tool says so when it applies.
 - **docx/pptx structural edits** add content at the end of the document or deck, and save to a
-  new file. Files in the Strict Open XML variant can be read but not edited this way.
+  new file. Files in the Strict Open XML variant can be read but not edited.
+- **Find and replace** is case-sensitive and not recorded as a tracked change. A match that crosses a
+  link, tracked change, field, tab or line break is left alone, and the result says how many were.
+- **Not yet checked in Microsoft Office itself.** Results are checked with automated tests on Linux,
+  macOS and Windows, but no one has yet confirmed them in desktop Word, Excel or PowerPoint.
 - Charts, macros/VBA, pivot table authoring, SmartArt, and animations are not supported for
   authoring in any mode.
 

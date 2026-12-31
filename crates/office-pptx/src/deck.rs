@@ -63,6 +63,24 @@ impl Deck {
             .ok_or_else(|| invalid(format!("the slide list has a broken link ({link})")))
     }
 
+    /// Every slide part and its notes, in deck order.
+    pub fn slides_and_notes(&mut self) -> Result<Vec<String>> {
+        let relationships = self.package.relationships(&self.part)?;
+        let targets: HashMap<String, String> =
+            relationships.into_iter().map(|r| (r.id, r.target)).collect();
+        let (mut parts, mut seen) = (Vec::new(), HashSet::new());
+        for link in self.slide_links()? {
+            let slide = targets
+                .get(&link)
+                .ok_or_else(|| invalid(format!("the slide list has a broken link ({link})")))?;
+            if seen.insert(slide.clone()) {
+                parts.push(slide.clone());
+                parts.extend(self.package.related(slide, "notesSlide")?);
+            }
+        }
+        Ok(parts)
+    }
+
     pub fn slide(&mut self, index: usize) -> Result<String> {
         let links = self.slide_links()?;
         let link = links.get(index).ok_or_else(|| {
@@ -234,7 +252,7 @@ impl Deck {
             let declaration = list.declarations(&[("p14", list.namespace())]);
             edits.push(list.append(format!(r#"<p14:sldId{declaration} id="{id}"/>"#)));
         }
-        let edited = xml::apply(&source, edits);
+        let edited = xml::apply(&source, edits)?;
         self.package.set(&self.part, edited);
         Ok(part)
     }
@@ -253,7 +271,7 @@ impl Deck {
             Some(extensions) => extensions.insert_before(markup),
             None => shapes.append(markup),
         };
-        let edited = xml::apply(&source, vec![edit]);
+        let edited = xml::apply(&source, vec![edit])?;
         self.package.set(slide, edited);
         Ok(())
     }
@@ -300,7 +318,7 @@ impl Deck {
         let old = body.children().filter(|e| e.is(A, "p"));
         let mut edits: Vec<xml::Edit> = old.map(|p| p.replace("")).collect();
         edits.push(body.append(paragraphs));
-        let edited = xml::apply(&source, edits);
+        let edited = xml::apply(&source, edits)?;
         self.package.set(notes, edited);
         Ok(())
     }
@@ -349,7 +367,7 @@ impl Deck {
         let edit = after_masters(tree.root(), &["sldMasterIdLst"])?.insert_after(format!(
             r#"<p:notesMasterIdLst{declarations}><p:notesMasterId r:id="{relationship}"/></p:notesMasterIdLst>"#
         ));
-        let edited = xml::apply(&source, vec![edit]);
+        let edited = xml::apply(&source, vec![edit])?;
         self.package.set(&self.part, edited);
         Ok(part)
     }
