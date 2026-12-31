@@ -1439,8 +1439,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "office-core",
+ "office-docx",
+ "office-pptx",
+ "office-xlsx",
+ "office_oxide",
  "serde",
  "sha2 0.10.9",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

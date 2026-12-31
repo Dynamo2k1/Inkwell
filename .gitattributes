@@ -1,0 +1,9 @@
+# Office files are compared byte for byte.
+*.docx binary
+*.docm binary
+*.xlsx binary
+*.xlsm binary
+*.pptx binary
+*.pptm binary
+*.png binary
+tests/fixtures/corpus/**/LICENSE -text

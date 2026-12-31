@@ -23,6 +23,158 @@ source = "github.com/h2non/filetype test fixtures (MIT)"
 license = "MIT"
 sha256 = "db99baeedae1da608af8c157581da28a5250e5fd59838c38363f84b821e8d588"
 
+# The corpus: one small file per hard feature, from MIT-licensed projects.
+# `cargo xtask corpus tests/fixtures/corpus` makes every edit to each.
+# Files those projects got from elsewhere (bug reports, other suites) are
+# left out, since their license may not cover them.
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/comments_tracked_changes.docx"
+features = "threaded comments, tracked changes, footnotes, text boxes"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/O15Conformance/WD/CommentExTest/Comments-Sample-15-12-01/Comment042.docx"
+license = "MIT"
+sha256 = "a8ab72021268c504cca48a1a99ae98032b94bdf664f8e8105aefcdc445024ef0"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/charts.docx"
+features = "charts with embedded workbooks"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestFiles/Of16-02.docx"
+license = "MIT"
+sha256 = "b3a6e8a5b16abe9e7812e0c32c6a194729c391e7e5ecdd9ac338e200bddf2097"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/headers_controls.docx"
+features = "headers, footers, fields, content controls bound to data"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/footer%20%26%20header/footer%20header%20even.docx"
+license = "MIT"
+sha256 = "f0dfe068dce4086437f838fcdda1efe1dc558bf3d9b132d594e3cb3f7c4b68d7"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/numbering.docx"
+features = "numbered lists"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/numbering/numbering-simple.docx"
+license = "MIT"
+sha256 = "ae2e3694320428c92c868f9d213210ccc81216b526c97fe4828bd83ba6c56e8e"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/smartart.docx"
+features = "SmartArt"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/smart%20art/SmartArt.docx"
+license = "MIT"
+sha256 = "3f370076c7191ee1aa978015a01a3a00511b838912a8e22b8c73df7e5a27e1a8"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/pivot_chart_styles.xlsx"
+features = "pivot table, chart, table, conditional formats, merged cells"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/Styles.xlsx"
+license = "MIT"
+sha256 = "a1ca7e60befe2ca550cd4729d68028de2a96aa163574892ed6a0890595b26468"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/shared_formulas_pivot.xlsx"
+features = "shared formulas, pivot table"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/Pivot3.xlsx"
+license = "MIT"
+sha256 = "03f3fe25836d165c08fd27be43010e55b372514a9ccaed966913e536465492d5"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/custom_xml.xlsx"
+features = "custom XML"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/NoExtDataE6.xlsx"
+license = "MIT"
+sha256 = "f2a375a46ec133bed66dccc28ca5914800d049aadb1326b19204ebf64ecb6287"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/macro.xlsm"
+features = "macros, calculation chain"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/spreadsheet/macro.xlsm"
+license = "MIT"
+sha256 = "6dd35cbb936ce4990c63d5747e43a363e1502a58f17c5f2ab6795849265a5d9f"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/charts.pptx"
+features = "charts with embedded workbooks"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestFiles/Of16-02.pptx"
+license = "MIT"
+sha256 = "70d0ac69333b86bb6a3c6e489664c9e4298b9cb62440d287d54c5fc7cd79197e"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/smartart_notes.pptx"
+features = "SmartArt, notes, animation"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/presentation/SmartArt_OrgChart1.pptx"
+license = "MIT"
+sha256 = "534b94adefd42e0874fc4c8c45fb7b1dbcd2df63dbec20d68762553869bc57dd"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/ink.pptx"
+features = "ink, VML, custom XML"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/presentation/Ink2.pptx"
+license = "MIT"
+sha256 = "b506c11a3aaa21f5dfb11350fc0ab259c343aba0974819c8974e73935a4b6460"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/macro.pptm"
+features = "macros"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/presentation/macro%20enabled.pptm"
+license = "MIT"
+sha256 = "075378b2e7a5f44049d17dfc277be5f5b6e05862c843d8778341a094cc70f1de"
+
+[[fixture]]
+file = "corpus/ClosedXML/external_validation.xlsx"
+features = "external links, data validation, sparklines"
+source = "https://github.com/ClosedXML/ClosedXML/blob/057f5976c788d97e8eac86d1a528bd5411d9386e/ClosedXML.Tests/Resource/Other/Sparklines/SourceDataFormulas/ExternalReference-output.xlsx"
+license = "MIT"
+sha256 = "dd22206dea6973e55c44a72ac08b2f5f7c699399e77f1a133db33a299a9f8f38"
+
+[[fixture]]
+file = "corpus/ClosedXML/comments.xlsx"
+features = "comments with VML drawings"
+source = "https://github.com/ClosedXML/ClosedXML/blob/057f5976c788d97e8eac86d1a528bd5411d9386e/ClosedXML.Tests/Resource/Other/Parts/MultiplePartsHaveNonUniqueRelId-input.xlsx"
+license = "MIT"
+sha256 = "ef95bb323fc07c2922daf97aa271a805f42204132542ee7c494541a218349801"
+
+[[fixture]]
+file = "corpus/ClosedXML/array_formula.xlsx"
+features = "array formula"
+source = "https://github.com/ClosedXML/ClosedXML/blob/057f5976c788d97e8eac86d1a528bd5411d9386e/ClosedXML.Tests/Resource/Other/Formulas/ArrayFormula.xlsx"
+license = "MIT"
+sha256 = "08ecd359938fe0439c775049324999d0556e5448994f083183932f776cbd3f53"
+
+[[fixture]]
+file = "corpus/ClosedXML/form_controls.xlsx"
+features = "form controls"
+source = "https://github.com/ClosedXML/ClosedXML/blob/057f5976c788d97e8eac86d1a528bd5411d9386e/ClosedXML.Tests/Resource/Other/Shapes/sheet-with-form-controls-output.xlsx"
+license = "MIT"
+sha256 = "9af1fc0d42bccb05de3309d1df3a6b56a8c97bfd8fd551338f34f960331a42b8"
+
+[[fixture]]
+file = "corpus/python-docx/comments_rich.docx"
+features = "comments with formatting"
+source = "https://github.com/python-openxml/python-docx/blob/e45454602b53e8e572b179ccf1c91093ec9f4ed7/features/steps/test_files/comments-rich-para.docx"
+license = "MIT"
+sha256 = "8ee6b9bd84c59169bc7e5838003806edefb2c51920f40035b7879d4a3414deed"
+
+[[fixture]]
+file = "corpus/python-pptx/many_charts.pptx"
+features = "several chart types"
+source = "https://github.com/scanny/python-pptx/blob/278b47b1dedd5b46ee84c286e77cdfb0bf4594be/features/steps/test_files/cht-charts.pptx"
+license = "MIT"
+sha256 = "fce05dd2945e8566865a62b48e122e4d2be51f7ca55b124f9bd6821a50819218"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/byte_order_mark.docx"
+features = "parts that start with a byte-order mark"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/v2FxTestFiles/wordprocessing/Normalize/sdsd.docx"
+license = "MIT"
+sha256 = "aba0a83d32e2ad2930300c6a90dc9ed1a0b470b3f15f66fc782221a51412e348"
+
+[[fixture]]
+file = "corpus/Open-XML-SDK/strict.docx"
+features = "the Strict variant, which edits have to refuse"
+source = "https://github.com/dotnet/Open-XML-SDK/blob/431ab05cf160248cc3885a4a766026d4f8243792/test/DocumentFormat.OpenXml.Tests.Assets/assets/TestDataStorage/O14ISOStrict/Word/name-Data%20Source%20Name%20for%20Column.docx"
+license = "MIT"
+sha256 = "3bae60102f09dfdca20e14d6cad1690689fa71fcf40fb657317be44ffe4d64aa"
+
 # Not yet vendored, found on disk, candidates for Phase 1 (office-legacy):
 #   github.com/gabriel-vasile/mimetype testdata/{doc.doc,xls.xls,ppt.ppt} (MIT)
 # Not vendored at all — the user's own real files under ~/Downloads, a

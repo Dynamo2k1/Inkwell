@@ -3,15 +3,14 @@
 //! `cargo xtask fetch-fixtures` — verifies every fixture listed in
 //! `tests/fixtures/MANIFEST.toml` is present and matches its recorded
 //! sha256, catching silent drift between the manifest and what's on
-//! disk. It deliberately does NOT download anything from the network
-//! yet (the python-docx/python-pptx/openpyxl upstream sparse-clone and
-//! the Apache POI test-data corpus fetch described in the office-rs plan
-//! are future work, not yet implemented) — it only verifies the fixtures
-//! already vendored locally, so running it is still meaningful today.
+//! disk. It downloads nothing.
 //!
 //! `cargo xtask diff-report <file>` — runs the same part-list snapshot
-//! office-core's save-time assertion uses, and prints it, so a fidelity
-//! failure can be inspected by hand without writing a one-off script.
+//! office_inspect uses, and prints it.
+//!
+//! `cargo xtask corpus <folder>` — see [`corpus`].
+
+mod corpus;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -25,12 +24,16 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("fetch-fixtures") => fetch_fixtures(),
+        Some("corpus") => {
+            let folder = args.get(1).context("usage: cargo xtask corpus <folder>")?;
+            corpus::run(Path::new(folder))
+        }
         Some("diff-report") => {
             let path = args.get(1).context("usage: cargo xtask diff-report <file>")?;
             diff_report(Path::new(path))
         }
         _ => {
-            eprintln!("usage: cargo xtask <fetch-fixtures|diff-report <file>>");
+            eprintln!("usage: cargo xtask <fetch-fixtures|corpus <folder>|diff-report <file>>");
             std::process::exit(1);
         }
     }

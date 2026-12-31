@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+office-docx.workspace = true
+office-xlsx.workspace = true
+office-pptx.workspace = true
+office_oxide.workspace = true
+tempfile.workspace = true
+zip.workspace = true
 anyhow.workspace = true
 sha2.workspace = true
 serde.workspace = true
