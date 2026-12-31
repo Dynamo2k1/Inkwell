@@ -454,6 +454,9 @@ fn declaration(prefix: &str, uri: &str) -> String {
     format!(" xmlns{colon}{prefix}=\"{uri}\"")
 }
 
+/// Attributes of one tag. Real ones have a few dozen at most.
+const MAX_ATTRIBUTES: usize = 10_000;
+
 /// Fails if a start tag's attributes are malformed or repeated, which makes
 /// Office report the whole file as damaged.
 fn check_attributes(tag: &BytesStart) -> Result<()> {
@@ -464,6 +467,9 @@ fn check_attributes(tag: &BytesStart) -> Result<()> {
     let Some(second) = keys.next().transpose().map_err(malformed)? else { return Ok(()) };
     let mut all = vec![first, second];
     for key in keys {
+        if all.len() >= MAX_ATTRIBUTES {
+            return Err(too_complex("attributes on one element"));
+        }
         all.push(key.map_err(malformed)?);
     }
     all.sort_unstable();
@@ -638,14 +644,15 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_with_very_many_attributes_is_read_quickly() {
-        let attributes: String = (0..200_000).map(|n| format!(r#" a{n}="""#)).collect();
-        let source = format!(r#"<a xmlns:x="u"{attributes} last="1"/>"#);
-        let started = std::time::Instant::now();
-        let tree = Tree::parse(&source).unwrap();
-        assert_eq!(tree.root().attr("last").as_deref(), Some("1"));
-        assert!(is_well_formed(source.as_bytes()));
-        assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
+    fn a_tag_may_not_have_absurdly_many_attributes() {
+        let source = |count: usize| {
+            let attributes: String = (0..count).map(|n| format!(r#" a{n}="""#)).collect();
+            format!("<a{attributes}/>")
+        };
+        assert!(Tree::parse(&source(MAX_ATTRIBUTES)).is_ok());
+        assert!(is_well_formed(source(MAX_ATTRIBUTES).as_bytes()));
+        assert!(Tree::parse(&source(MAX_ATTRIBUTES + 1)).is_err());
+        assert!(!is_well_formed(source(MAX_ATTRIBUTES + 1).as_bytes()));
     }
 
     #[test]
