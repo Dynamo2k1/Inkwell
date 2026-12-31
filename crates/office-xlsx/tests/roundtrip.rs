@@ -95,12 +95,12 @@ fn write_cells_preserves_all_parts() {
 
     let before_parts = list_zip_parts(&dest);
 
-    let count = office_xlsx::write_cells(
+    let report = office_xlsx::write_cells(
         &dest,
         vec![(0, "A1".to_string(), CellWriteValue::Text("new value".to_string()))],
     )
     .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(report.cells_written, 1);
 
     let after_parts = list_zip_parts(&dest);
     assert_eq!(before_parts, after_parts, "write_cells must not add or drop any zip part");

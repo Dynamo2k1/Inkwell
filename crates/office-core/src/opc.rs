@@ -166,6 +166,18 @@ fn already_exists(dest: &Path) -> OfficeCoreError {
     ))
 }
 
+/// Makes a rename survive a power cut. Best effort: by now the save has
+/// succeeded, and some file systems don't support this.
+fn sync_folder(dest: &Path) {
+    #[cfg(unix)]
+    if let Some(folder) = dest.parent() {
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+        let _ = std::fs::File::open(folder).and_then(|folder| folder.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = dest;
+}
+
 /// A save in progress: a temporary file in the destination's directory,
 /// deleted on drop unless it is moved into place.
 pub(crate) struct StagedFile {
@@ -209,6 +221,7 @@ impl StagedFile {
             std::fs::set_permissions(&self.temp, existing.permissions())?;
         }
         self.temp.persist(&self.dest).map_err(|e| e.error)?;
+        sync_folder(&self.dest);
         Ok(())
     }
 
@@ -221,7 +234,9 @@ impl StagedFile {
             } else {
                 e.error.into()
             }
-        })
+        })?;
+        sync_folder(&self.dest);
+        Ok(())
     }
 
     /// Flushes the contents to disk, so a crash can't leave an empty file

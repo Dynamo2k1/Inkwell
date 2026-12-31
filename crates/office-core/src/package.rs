@@ -7,10 +7,10 @@
 
 use crate::error::{OfficeCoreError, Result};
 use crate::opc::StagedFile;
-use crate::xml::{self, Tree};
-use std::collections::{BTreeMap, HashSet};
+use crate::xml::{self, Element, Tree};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
 const CONTENT_TYPES: &str = "[Content_Types].xml";
@@ -24,10 +24,15 @@ pub(crate) const MAX_PART_BYTES: u64 = 1 << 30;
 /// XML is held in memory as text and parsed, so it gets a lower limit.
 const MAX_XML_BYTES: usize = 256 << 20;
 
+type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
+
 pub struct Package {
-    archive: zip::ZipArchive<Cursor<Vec<u8>>>,
+    path: PathBuf,
+    archive: Archive,
     /// Parts replaced or added since opening.
     changed: BTreeMap<String, Vec<u8>>,
+    /// Original parts to leave out when saving.
+    removed: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,27 +46,30 @@ pub struct Relationship {
 
 impl Package {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(path)?))?;
+        let path = path.as_ref().to_path_buf();
+        let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path)?))?;
         // Copying shared data once per entry could turn a small file into
         // an enormous one. Office never writes files like that.
         if archive.has_overlapping_files()? {
             return Err(OfficeCoreError::Invalid("the file's zip entries overlap".into()));
         }
-        Ok(Self { archive, changed: BTreeMap::new() })
+        Ok(Self { path, archive, changed: BTreeMap::new(), removed: BTreeSet::new() })
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.changed.contains_key(name) || self.archive.index_for_name(name).is_some()
+        self.changed.contains_key(name)
+            || (!self.removed.contains(name) && self.archive.index_for_name(name).is_some())
     }
 
     pub fn part(&mut self, name: &str) -> Result<Vec<u8>> {
         if let Some(data) = self.changed.get(name) {
             return Ok(data.clone());
         }
-        let entry = self
-            .archive
-            .by_name(name)
-            .map_err(|_| OfficeCoreError::Invalid(format!("the file has no part named {name}")))?;
+        let missing = || OfficeCoreError::Invalid(format!("the file has no part named {name}"));
+        if self.removed.contains(name) {
+            return Err(missing());
+        }
+        let entry = self.archive.by_name(name).map_err(|_| missing())?;
         let mut data = Vec::new();
         entry.take(MAX_PART_BYTES + 1).read_to_end(&mut data)?;
         if data.len() as u64 > MAX_PART_BYTES {
@@ -93,6 +101,38 @@ impl Package {
         );
         self.declare_type(&entry)?;
         self.set(name, data);
+        Ok(())
+    }
+
+    /// Removes a part that only `owner` refers to, together with its
+    /// content type, its own relationships and `owner`'s link to it.
+    pub fn remove(&mut self, owner: &str, name: &str) -> Result<()> {
+        let is_name = |found: &str| {
+            found.strip_prefix('/').is_some_and(|found| found.eq_ignore_ascii_case(name))
+        };
+        self.remove_from_root(CONTENT_TYPES, |e| {
+            e.is(CONTENT_TYPES_NS, "Override") && e.attr("PartName").is_some_and(|n| is_name(&n))
+        })?;
+        self.remove_from_root(&rels_name(owner), |e| {
+            e.is(RELATIONSHIPS_NS, "Relationship")
+                && e.attr("TargetMode").as_deref() != Some("External")
+                && e.attr("Target").is_some_and(|target| resolve(owner, &target) == name)
+        })?;
+        for part in [name.to_string(), rels_name(name)] {
+            self.changed.remove(&part);
+            if self.archive.index_for_name(&part).is_some() {
+                self.removed.insert(part);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_from_root(&mut self, part: &str, unwanted: impl Fn(&Element) -> bool) -> Result<()> {
+        let source = self.text(part)?;
+        let tree = Tree::parse(&source)?;
+        let edits = tree.root().children().filter(unwanted).map(|e| e.replace("")).collect();
+        let edited = xml::apply(&source, edits);
+        self.set(part, edited);
         Ok(())
     }
 
@@ -195,6 +235,7 @@ impl Package {
     pub fn unused_name(&self, prefix: &str, suffix: &str) -> String {
         let prefix_lower = prefix.to_ascii_lowercase();
         let existing = self.archive.file_names().flatten();
+        // Names of removed parts aren't reused.
         let names = existing.chain(self.changed.keys().map(|name| name.as_str().into()));
         let used: HashSet<String> = names
             .filter_map(|name| {
@@ -214,19 +255,31 @@ impl Package {
         staged.create_new()
     }
 
-    /// Saves over `dest`, which is only replaced once the result passes.
-    pub fn save_over(self, dest: impl AsRef<Path>) -> Result<()> {
-        let staged = StagedFile::new(dest.as_ref())?;
-        self.write_verified(staged.path())?;
+    /// Saves over the file this was opened from, which is only replaced
+    /// once the result passes, and only if nobody else has changed it.
+    pub fn save(mut self) -> Result<()> {
+        let path = std::mem::take(&mut self.path);
+        let staged = StagedFile::new(&path)?;
+        let archive = self.write_verified(staged.path())?;
+        let opened = archive.into_inner().into_inner();
+        if std::fs::read(&path)? != opened {
+            return Err(OfficeCoreError::Invalid(format!(
+                "{} was changed by something else during the edit; nothing was saved, try again",
+                path.display()
+            )));
+        }
         staged.replace()
     }
 
-    fn write_verified(mut self, path: &Path) -> Result<()> {
+    fn write_verified(mut self, path: &Path) -> Result<Archive> {
         let mut writer = zip::ZipWriter::new(std::fs::File::create(path)?);
         let options = SimpleFileOptions::default();
         for i in 0..self.archive.len() {
             let entry = self.archive.by_index_raw(i)?;
             let name = entry.name()?.into_owned();
+            if self.removed.contains(&name) {
+                continue;
+            }
             match self.changed.get(&name) {
                 Some(data) => {
                     writer.start_file(name, options)?;
@@ -236,13 +289,14 @@ impl Package {
             }
         }
         for (name, data) in &self.changed {
-            if self.archive.index_for_name(name).is_none() {
+            if self.removed.contains(name) || self.archive.index_for_name(name).is_none() {
                 writer.start_file(name.as_str(), options)?;
                 writer.write_all(data)?;
             }
         }
         writer.finish()?;
-        self.verify(path)
+        self.verify(path)?;
+        Ok(self.archive)
     }
 
     /// Re-reads the saved file and compares it with what was intended.
@@ -253,8 +307,12 @@ impl Package {
             let mut original = self.archive.by_index_raw(i)?;
             let name = original.name()?.into_owned();
             match saved.index_for_name(&name) {
+                None if self.removed.contains(&name) => {}
                 None => missing.push(name),
                 Some(_) if self.changed.contains_key(&name) => {}
+                Some(_) if self.removed.contains(&name) => {
+                    suspicious.push(format!("{name}: still there after being removed"));
+                }
                 Some(index) => {
                     let mut copy = saved.by_index_raw(index)?;
                     let same_header = (copy.crc32(), copy.size(), copy.compression())
@@ -414,5 +472,54 @@ mod tests {
         assert_eq!(zip::ZipArchive::new(Cursor::new(bytes)).unwrap().len(), 2);
         let error = Package::open(&path).err().expect("accepted shared data");
         assert!(error.to_string().contains("overlap"), "{error}");
+    }
+
+    fn sample(path: &Path) {
+        let types = format!(
+            r#"<Types xmlns="{CONTENT_TYPES_NS}"><Override PartName="/xl/A.xml" ContentType="a"/><Override PartName="/xl/b.xml" ContentType="b"/></Types>"#
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="{RELATIONSHIPS_NS}"><Relationship Id="r1" Type="{REL}/a" Target="a.xml"/><Relationship Id="r2" Type="{REL}/b" Target="b.xml"/></Relationships>"#
+        );
+        let parts = [
+            (CONTENT_TYPES, types.as_bytes()),
+            ("xl/_rels/w.xml.rels", rels.as_bytes()),
+            ("xl/a.xml", b"<a/>".as_slice()),
+            ("xl/b.xml", b"<b/>"),
+        ];
+        write_zip(path, &parts);
+    }
+
+    #[test]
+    fn removing_a_part_removes_every_mention_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        sample(&path);
+        let mut package = Package::open(&path).unwrap();
+        package.remove("xl/w.xml", "xl/a.xml").unwrap();
+        assert!(!package.contains("xl/a.xml"));
+        package.save().unwrap();
+
+        let mut package = Package::open(&path).unwrap();
+        assert!(!package.contains("xl/a.xml"));
+        assert_eq!(package.text("xl/b.xml").unwrap(), "<b/>");
+        let targets = package.relationships("xl/w.xml").unwrap();
+        assert_eq!(targets.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), ["xl/b.xml"]);
+        let types = package.text(CONTENT_TYPES).unwrap();
+        assert!(!types.contains("A.xml") && types.contains("/xl/b.xml"), "{types}");
+    }
+
+    #[test]
+    fn refuses_to_overwrite_changes_made_since_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        sample(&path);
+        let mut package = Package::open(&path).unwrap();
+        package.set("xl/a.xml", "<a>mine</a>");
+        write_zip(&path, &[("xl/a.xml", b"<a>theirs</a>")]);
+        let theirs = std::fs::read(&path).unwrap();
+        let error = package.save().unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), theirs);
     }
 }

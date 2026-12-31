@@ -376,11 +376,21 @@ impl OfficeMcp {
         }
     }
 
-    #[tool(description = "Set one or more individual cell values on an existing .xlsx's already-existing sheets, in place, under the mandatory part-list-diff fidelity check. Cannot add sheets or set formatting — use xlsx_create for that.")]
+    #[tool(description = "Set cell values in an existing .xlsx, in place. Sheets are counted from 0. New cells and rows are created as needed; cells keep their formatting, and everything else in the workbook stays as it was. Either every write succeeds or the file is unchanged. Refuses table headers, parts of array formulas, and cells hidden by a merge. Text is stored as text, never as a formula. Cannot add sheets or set formatting.")]
     async fn xlsx_write_cells(&self, Parameters(args): Parameters<XlsxWriteCellsArgs>) -> CallToolResult {
         let writes = args.writes.into_iter().map(XlsxCellWrite::into_write).collect();
         match office_xlsx::write_cells(&args.path, writes) {
-            Ok(count) => ok_json(json!({ "path": args.path, "cells_written": count })),
+            Ok(report) => {
+                let mut result = json!({ "path": args.path, "cells_written": report.cells_written });
+                if report.formulas_need_recalculation {
+                    result["note"] = json!(
+                        "Formula results in this workbook may be out of date until Excel \
+                         recalculates them, which it does when the file is opened. Reading the \
+                         file before then can return old results."
+                    );
+                }
+                ok_json(result)
+            }
             Err(e) => error_result(e),
         }
     }

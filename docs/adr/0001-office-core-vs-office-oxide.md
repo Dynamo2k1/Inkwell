@@ -88,21 +88,25 @@ Structural docx and pptx edits now go through `office_core::package::Package`:
   parts nothing here understands.
 - `office_core::xml::Tree` records where each element sits in the source, so new markup is spliced
   into the original XML rather than re-serialising it.
-- The saved file is re-read before it goes into place: untouched parts must match the original's size and CRC, edited parts must hold exactly what was intended and be well-formed.
+- The saved file is re-read before it goes into place: untouched parts must match the original's compressed bytes, edited parts must hold exactly what was intended and be well-formed.
 - Reads are capped, and so are element and namespace counts, because files may be hostile.
 
 Rejected: extending the rebuild to more element kinds. It would always lag behind what real files
 contain, and would fail silently each time.
 
-## A second gap: xlsx edits
+## xlsx cell writes patch the package too (December 2026)
 
-`office_oxide`'s XLSX edit type (`EditableXlsx`) is narrower still: it can only set individual
-cell *values* on a sheet that already exists. It cannot add/rename/reorder sheets, set column
-widths, or apply cell formatting to an existing file — those are only possible through
-`XlsxWriter` at creation time. `office-xlsx::create` exposes that full creation-time surface;
-`office-xlsx::write_cells` exposes only what `EditableXlsx` actually supports. **Freeze panes
-have no write support anywhere in `office_oxide` v0.1.15, creation included** — there is no
-`xlsx_freeze_panes` tool in `office-mcp` because there is nothing real for it to call.
+`office_oxide`'s `EditableXlsx::set_cell` replaced a cell's markup without looking at what depended
+on it. Overwriting the first cell of a shared formula left every other cell of that formula with
+none, and the call still reported success. It also left the calculation chain listing cells that no
+longer had formulas, which Excel reports as damage.
+
+`office_xlsx::write_cells` now splices cells into the sheet itself. Cells that shared an overwritten
+formula get their own copy of it, the calculation chain is dropped (Excel rebuilds it), and the
+workbook is marked for recalculation. Writes that can't be made safely are refused by name.
+
+Adding sheets, formatting and freeze panes on an existing file are not built yet. `office_oxide`
+v0.1.15 can't write freeze panes even in a new workbook.
 
 ## Consequences
 

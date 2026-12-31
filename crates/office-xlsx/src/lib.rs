@@ -1,20 +1,24 @@
-//! Read/create/edit surface for `.xlsx`, built entirely on `office-core`'s
-//! `opc` module. See `docs/adr/0001` for the honest scope boundary this
-//! crate keeps to: `office_oxide`'s XLSX *edit* API (`EditableXlsx`) only
-//! supports setting individual cell values on an already-existing sheet —
-//! it cannot add/rename/reorder sheets or set freeze panes on a file that
-//! already exists. Those operations are only possible while *creating* a
-//! new workbook with `XlsxWriter`. This is not an office-rs limitation
-//! layered on top of a more capable engine — it is the real shape of
-//! `office_oxide` v0.1.15's public API, and this crate does not pretend
-//! otherwise by accepting parameters it can't honor.
+//! Read/create/edit surface for `.xlsx`.
+//!
+//! Reading and creating go through `office_oxide`. Editing patches the
+//! original package instead (see [`office_core::package`]). For now it only
+//! sets cell values: adding sheets and styling cells is possible when
+//! creating a workbook, not in an existing one.
 
+mod address;
+mod formula;
+mod sheet;
+mod workbook;
+
+use address::Cell;
 use office_core::error::{OfficeCoreError, Result};
-use office_core::opc::{CreateSession, EditSession, ReadHandle};
+use office_core::opc::{CreateSession, ReadHandle};
 use office_oxide::ir::DocumentIR;
-use office_oxide::xlsx::edit::{CellValue as EditCellValue, EditableXlsx};
 use office_oxide::xlsx::write::{CellData, CellStyle, XlsxWriter};
+use sheet::Writes;
+use std::collections::BTreeMap;
 use std::path::Path;
+use workbook::Workbook;
 
 pub struct XlsxRead {
     pub ir: DocumentIR,
@@ -136,31 +140,49 @@ pub fn create(dest: impl AsRef<Path>, sheets: Vec<SheetSpec>) -> Result<()> {
     session.save(dest, |w, path| Ok(w.save(path)?))
 }
 
-/// Sets one or more individual cell values on an existing workbook's
-/// already-existing sheets, in place, under the mandatory part-list-diff
-/// assertion. `sheet_index` is 0-based per `office_oxide`'s own
-/// convention. Returns the number of cells successfully set.
+/// What [`write_cells`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteReport {
+    pub cells_written: usize,
+    /// The workbook has formulas. The results stored with them may be out
+    /// of date until Excel recalculates them, which it does on opening.
+    pub formulas_need_recalculation: bool,
+}
+
+/// Sets cell values in an existing workbook, in place. Sheets are counted
+/// from 0 in tab order. Either every write succeeds or the file is left
+/// alone, and nothing but the given cells changes: they keep their style,
+/// and formulas that shared text with an overwritten one get their own.
 ///
-/// This cannot add a sheet, resize columns, or set freeze panes — see
-/// the module-level doc. A cell write targeting a sheet index that
-/// doesn't exist, or a chart/dialog sheet with no cells, fails loudly
-/// (office_oxide's own documented behavior) rather than silently no-op.
+/// Writes that would leave the workbook damaged or be invisible are
+/// refused: table headers, parts of an array formula, and cells hidden by
+/// a merged one.
 pub fn write_cells(
     path: impl AsRef<Path>,
     writes: Vec<(usize, String, CellWriteValue)>,
-) -> Result<usize> {
-    let path = path.as_ref();
-    let mut session = EditSession::<EditableXlsx>::open(path, |p| Ok(EditableXlsx::open(p)?))?;
-    let mut count = 0;
-    for (sheet_index, cell_ref, value) in writes {
-        session
-            .editor_mut()
-            .set_cell(sheet_index, &cell_ref, value.into_edit_value())
-            .map_err(office_oxide::OfficeError::from)?;
-        count += 1;
+) -> Result<WriteReport> {
+    let mut sheets: BTreeMap<usize, Writes> = BTreeMap::new();
+    for (sheet, name, value) in writes {
+        let cell = Cell::parse(&name)
+            .ok_or_else(|| OfficeCoreError::Invalid(format!("{name:?} is not a cell, such as B7")))?;
+        sheet::check(cell, &value)?;
+        sheets.entry(sheet).or_default().insert(cell, value);
     }
-    session.save(path, |editor, dest| Ok(editor.save(dest)?))?;
-    Ok(count)
+    let cells_written = sheets.values().map(BTreeMap::len).sum();
+    let mut workbook = Workbook::open(path)?;
+    let mut removed_formula = false;
+    for (index, writes) in sheets {
+        removed_formula |= workbook.write(index, &writes)?;
+    }
+    if removed_formula {
+        workbook.drop_calculation_chain()?;
+    }
+    let formulas_need_recalculation = workbook.has_formulas()?;
+    if formulas_need_recalculation {
+        workbook.recalculate_on_open()?;
+    }
+    workbook.package.save()?;
+    Ok(WriteReport { cells_written, formulas_need_recalculation })
 }
 
 #[derive(Debug, Clone)]
@@ -169,17 +191,6 @@ pub enum CellWriteValue {
     Text(String),
     Number(f64),
     Boolean(bool),
-}
-
-impl CellWriteValue {
-    fn into_edit_value(self) -> EditCellValue {
-        match self {
-            Self::Empty => EditCellValue::Empty,
-            Self::Text(s) => EditCellValue::String(s),
-            Self::Number(n) => EditCellValue::Number(n),
-            Self::Boolean(b) => EditCellValue::Boolean(b),
-        }
-    }
 }
 
 /// Validates `path` is an `.xlsx` before any read-side tool trusts it is

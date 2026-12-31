@@ -747,6 +747,7 @@ dependencies = [
  "office_oxide",
  "serde",
  "serde_json",
+ "tempfile",
  "zip",
 ]
 

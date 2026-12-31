@@ -149,6 +149,8 @@ impl<'a> Tree<'a> {
                     tree.nodes[id].inner.end = start;
                     tree.nodes[id].span.end = end;
                 }
+                // Office files may not have one, and it could redefine text.
+                Event::DocType(_) => return Err(malformed("it has a document type declaration")),
                 Event::Eof => break,
                 _ => {}
             }
@@ -249,6 +251,25 @@ impl<'t> Element<'t> {
         &self.tree.source[self.node().inner.clone()]
     }
 
+    /// The decoded text directly inside the element.
+    pub fn text(&self) -> String {
+        let mut reader = quick_xml::Reader::from_str(self.inner_xml());
+        let (mut out, mut depth) = (String::new(), 0u32);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(_)) => depth += 1,
+                Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+                Ok(Event::Text(t)) if depth == 0 => out.push_str(&t),
+                Ok(Event::CData(t)) if depth == 0 => out.push_str(&t),
+                Ok(Event::GeneralRef(name)) if depth == 0 => {
+                    out.push_str(&unescape(&format!("&{};", &*name)));
+                }
+                Ok(Event::Eof) | Err(_) => return out,
+                Ok(_) => {}
+            }
+        }
+    }
+
     pub fn parent(&self) -> Option<Element<'t>> {
         self.at(self.node().parent)
     }
@@ -342,6 +363,33 @@ impl<'t> Element<'t> {
             Edit { range: end - 2..end, markup }
         } else {
             Edit { range: end..end, markup: markup.into() }
+        }
+    }
+
+    /// Sets an attribute, by its name as written, or removes it.
+    pub fn set_attr(&self, name: &str, value: Option<&str>) -> Edit {
+        let source = self.tree.source;
+        let name_end = self.node().span.start + 1 + self.qualified_name().len();
+        let tag_end = match self.is_self_closing() {
+            true => self.node().span.end - 2,
+            false => self.node().inner.start - 1,
+        };
+        let tag = &source[name_end..tag_end];
+        let found = Attributes::new(tag, 0).flatten().find_map(|a| {
+            let (key, Cow::Borrowed(raw)) = (a.key.0, a.value) else { return None };
+            let offset = |part: &str| part.as_ptr() as usize - source.as_ptr() as usize;
+            (key == name).then(|| (offset(key), offset(raw)..offset(raw) + raw.len()))
+        });
+        match (found, value) {
+            (Some((_, range)), Some(value)) => Edit { range, markup: escape(value) },
+            (Some((key, range)), None) => {
+                let start = source[..key].trim_end().len();
+                Edit { range: start..range.end + 1, markup: String::new() }
+            }
+            (None, value) => {
+                let markup = value.map_or(String::new(), |v| format!(" {name}=\"{}\"", escape(v)));
+                Edit { range: name_end..name_end, markup }
+            }
         }
     }
 
@@ -457,8 +505,25 @@ mod tests {
     }
 
     #[test]
+    fn sets_and_removes_attributes_in_place() {
+        let tree = Tree::parse(DOC).unwrap();
+        let b = tree.root().child("urn:x", "b").unwrap();
+        let edit = |name, value| apply(DOC, vec![b.set_attr(name, value)]);
+        assert_eq!(edit("note", Some("<")), DOC.replace("1 > 0", "&lt;"));
+        assert_eq!(edit("note", None), DOC.replace(r#" note="1 > 0""#, ""));
+        assert_eq!(edit("new", Some("1")), DOC.replace("<x:b ", r#"<x:b new="1" "#));
+        assert_eq!(edit("new", None), DOC);
+    }
+
+    #[test]
+    fn reads_text_however_it_is_written() {
+        let tree = Tree::parse("<a>1 &lt; &#50;<!-- no --><b>no</b><![CDATA[ & 3]]></a>").unwrap();
+        assert_eq!(tree.root().text(), "1 < 2 & 3");
+    }
+
+    #[test]
     fn rejects_broken_documents() {
-        for bad in ["", "<a>", "<a></b>", "<a/><b/>", "<a><b></a>", "<p:a/>", "<a"] {
+        for bad in ["", "<a>", "<a></b>", "<a/><b/>", "<a><b></a>", "<p:a/>", "<a", "<!DOCTYPE a><a/>"] {
             assert!(Tree::parse(bad).is_err(), "accepted {bad:?}");
         }
     }

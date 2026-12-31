@@ -5,7 +5,7 @@
 Inkwell is an MCP server (binary name `office-mcp`) that replaces `office-docs-mcp`. It wraps
 [`office_oxide`](https://crates.io/crates/office_oxide) and adds one guarantee office_oxide alone
 doesn't have: **edits are checked, and untouched content stays untouched.** Structural docx and
-pptx edits patch the original file: every part the edit doesn't need is copied across still
+pptx edits, and xlsx cell writes, patch the original file: every part the edit doesn't need is copied across still
 compressed, byte for byte. The result is written to a temporary file and re-read, and it only
 goes into place if nothing was lost. A failed edit leaves your original exactly as it was.
 
@@ -33,10 +33,12 @@ slide).
   file's content — not something to build on. No write/edit support exists for these at all.
   Fixing this (Phase 1) requires installing LibreOffice first, which hasn't been asked for or
   done yet.
-- **xlsx**: `xlsx_write_cells` can only set a value in a cell that already exists on an already-
-  existing sheet. It cannot add sheets, set formatting, or set freeze panes on an existing file —
-  those are only possible via `xlsx_create` (a brand-new workbook). Freeze panes has **no** write
-  support anywhere, creation included — the underlying library simply doesn't have it.
+- **xlsx**: `xlsx_write_cells` sets values in the sheets a workbook already has, adding cells and
+  rows as needed. It cannot add sheets, write formulas, or set formatting or freeze panes on an
+  existing file. It refuses to rename table columns, change one cell of an array formula, or write
+  to a cell hidden by a merge.
+- **Formula results are not recalculated.** After a cell write, Excel does that when it opens the
+  file; until then, reading the file can return old results. The tool says so when it applies.
 - **docx/pptx structural edits** add content at the end of the document or deck, and save to a
   new file. Files in the Strict Open XML variant can be read but not edited this way.
 - Charts, macros/VBA, pivot table authoring, SmartArt, and animations are not supported for
@@ -70,8 +72,8 @@ cargo run -p xtask -- fetch-fixtures      # verify fixture checksums
 cargo run -p xtask -- diff-report <file>  # inspect a file's part list by hand
 ```
 
-The tests include real Word and PowerPoint files, and check that each structural edit leaves every
-unrelated part of the file identical.
+The tests include real Word, Excel and PowerPoint files, and check that edits leave every unrelated
+part of the file identical.
 
 ## Register with Claude Code
 
