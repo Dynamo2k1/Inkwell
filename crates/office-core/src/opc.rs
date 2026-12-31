@@ -153,10 +153,7 @@ impl<W> CreateSession<W> {
         do_save: impl FnOnce(&W, &Path) -> office_oxide::Result<()>,
     ) -> Result<()> {
         let dest = dest.as_ref();
-        if dest.exists() {
-            return Err(already_exists(dest));
-        }
-        let staged = StagedFile::new(dest)?;
+        let staged = StagedFile::for_new(dest)?;
         do_save(&self.writer, staged.path())?;
         staged.create_new()
     }
@@ -171,13 +168,18 @@ fn already_exists(dest: &Path) -> OfficeCoreError {
 
 /// A save in progress: a temporary file in the destination's directory,
 /// deleted on drop unless it is moved into place.
-struct StagedFile {
+pub(crate) struct StagedFile {
     dest: PathBuf,
     temp: tempfile::TempPath,
 }
 
 impl StagedFile {
-    fn new(dest: &Path) -> Result<Self> {
+    /// Like [`Self::new`], but fails straight away if `dest` exists.
+    pub(crate) fn for_new(dest: &Path) -> Result<Self> {
+        if dest.exists() { Err(already_exists(dest)) } else { Self::new(dest) }
+    }
+
+    pub(crate) fn new(dest: &Path) -> Result<Self> {
         // Follow symlinks, so the link's target is replaced and not the link.
         let dest = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
         let dir = match dest.parent() {
@@ -196,12 +198,12 @@ impl StagedFile {
         Ok(Self { dest, temp })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.temp
     }
 
     /// Moves the staged file over `dest`, keeping `dest`'s permissions.
-    fn replace(self) -> Result<()> {
+    pub(crate) fn replace(self) -> Result<()> {
         self.sync()?;
         if let Ok(existing) = std::fs::metadata(&self.dest) {
             std::fs::set_permissions(&self.temp, existing.permissions())?;
@@ -211,7 +213,7 @@ impl StagedFile {
     }
 
     /// Moves the staged file to `dest`, failing if something is there.
-    fn create_new(self) -> Result<()> {
+    pub(crate) fn create_new(self) -> Result<()> {
         self.sync()?;
         self.temp.persist_noclobber(&self.dest).map_err(|e| {
             if e.error.kind() == std::io::ErrorKind::AlreadyExists {

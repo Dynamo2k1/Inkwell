@@ -699,6 +699,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "office_oxide",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha2",
@@ -715,6 +716,7 @@ dependencies = [
  "office_oxide",
  "serde",
  "serde_json",
+ "tempfile",
  "zip 2.6.1",
 ]
 
@@ -745,6 +747,7 @@ dependencies = [
  "office_oxide",
  "serde",
  "serde_json",
+ "tempfile",
  "zip 2.6.1",
 ]
 

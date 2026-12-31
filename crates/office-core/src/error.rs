@@ -30,6 +30,9 @@ pub enum OfficeCoreError {
         /// The part path and a short description of what looked wrong.
         details: Vec<String>,
     },
+    /// The request can't be carried out on this document, or the document
+    /// itself is damaged. The message says what to change.
+    Invalid(String),
     /// A plain I/O error unrelated to the zip/XML layers above.
     Io(std::io::Error),
 }
@@ -52,6 +55,7 @@ impl fmt::Display for OfficeCoreError {
                 details.len(),
                 details.join("; ")
             ),
+            Self::Invalid(message) => f.write_str(message),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

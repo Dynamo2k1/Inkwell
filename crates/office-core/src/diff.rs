@@ -41,7 +41,9 @@ fn looks_like_xml(name: &str) -> bool {
 }
 
 fn is_well_formed_xml(bytes: &[u8]) -> bool {
-    quick_xml_check::Reader::from_bytes(bytes).check_well_formed()
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        crate::xml::Tree::parse(text.trim_start_matches('\u{feff}')).is_ok()
+    })
 }
 
 /// Snapshot every part in the OOXML zip container at `path`.
@@ -133,74 +135,6 @@ pub fn assert_save_preserved_fidelity(
     assert_no_part_loss(before, after, explicitly_removed)?;
     assert_no_suspicious_shrinkage(before, after)?;
     Ok(())
-}
-
-/// Minimal, dependency-free well-formedness checker: a hand-rolled XML
-/// tag-balance scanner. This deliberately avoids depending on a full XML
-/// parser crate for office-core itself — it only needs to answer "is the
-/// tag structure balanced and not truncated mid-tag," not parse semantics.
-mod quick_xml_check {
-    pub struct Reader<'a> {
-        bytes: &'a [u8],
-    }
-
-    impl<'a> Reader<'a> {
-        pub fn from_bytes(bytes: &'a [u8]) -> Self {
-            Self { bytes }
-        }
-
-        /// Walks the byte stream tracking a stack of open tag names.
-        /// Returns false on: an unclosed `<`, a mismatched close tag, or a
-        /// non-empty stack at end-of-input. This is intentionally strict
-        /// about well-formedness, not lenient about HTML-style tag soup —
-        /// OOXML parts are always strict XML.
-        pub fn check_well_formed(&self) -> bool {
-            let s = match std::str::from_utf8(self.bytes) {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            let mut stack: Vec<&str> = Vec::new();
-            let mut chars = s.char_indices().peekable();
-            while let Some((i, c)) = chars.next() {
-                if c != '<' {
-                    continue;
-                }
-                let rest = &s[i..];
-                let close_idx = match rest.find('>') {
-                    Some(idx) => idx,
-                    None => return false, // unclosed tag
-                };
-                let tag_content = &rest[1..close_idx];
-                // Skip the content we just scanned past.
-                while let Some((j, _)) = chars.peek() {
-                    if *j < i + close_idx + 1 {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if tag_content.starts_with('?') || tag_content.starts_with('!') {
-                    continue; // declaration / comment / doctype
-                }
-                if let Some(name) = tag_content.strip_prefix('/') {
-                    let name = name.split_whitespace().next().unwrap_or("");
-                    match stack.pop() {
-                        Some(open) if open == name => {}
-                        _ => return false, // mismatched or extra close tag
-                    }
-                } else if let Some(name) = tag_content.strip_suffix('/') {
-                    let _ = name.split_whitespace().next().unwrap_or(""); // self-closing, no push
-                } else {
-                    let name = tag_content.split_whitespace().next().unwrap_or("");
-                    if name.is_empty() {
-                        return false;
-                    }
-                    stack.push(name);
-                }
-            }
-            stack.is_empty()
-        }
-    }
 }
 
 #[cfg(test)]

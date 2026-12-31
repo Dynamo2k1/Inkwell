@@ -316,7 +316,7 @@ impl OfficeMcp {
         }
     }
 
-    #[tool(description = "Append a new paragraph to an existing .docx, writing the result to `dest` (may differ from `source`). Rebuilds the document from its own IR, so element kinds without a rebuild path (beyond paragraphs/tables/images/lists) may be dropped — see office-rs docs/adr/0001.")]
+    #[tool(description = "Append a new paragraph to an existing .docx, writing the result to the new file `dest`. Everything already in the document is preserved.")]
     async fn docx_append_paragraph(&self, Parameters(args): Parameters<DocxAppendParagraphArgs>) -> CallToolResult {
         let runs: Vec<office_docx::RunSpec> = args.runs.into_iter().map(run_arg_to_spec).collect();
         match office_docx::append_paragraph(&args.source, &args.dest, runs, args.alignment.as_deref()) {

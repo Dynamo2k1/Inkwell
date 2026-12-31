@@ -1,0 +1,332 @@
+//! In-place editing of an OOXML package.
+//!
+//! A [`Package`] changes only the parts it is told to. On save, every other
+//! part is copied across still compressed, so it is identical to the
+//! original by construction, whether or not this workspace understands it.
+//! The saved file is then re-read and checked before it goes into place.
+
+use crate::error::{OfficeCoreError, Result};
+use crate::opc::StagedFile;
+use crate::xml::{self, Tree};
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use zip::write::SimpleFileOptions;
+
+const CONTENT_TYPES: &str = "[Content_Types].xml";
+const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+/// Prefix of every relationship type the format crates use.
+pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// No legitimate part comes close; a zip bomb does.
+const MAX_PART_BYTES: u64 = 1 << 30;
+
+pub struct Package {
+    archive: zip::ZipArchive<Cursor<Vec<u8>>>,
+    /// Parts replaced or added since opening.
+    changed: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relationship {
+    pub id: String,
+    pub kind: String,
+    /// The target part's name, or the raw target when `external`.
+    pub target: String,
+    pub external: bool,
+}
+
+impl Package {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let archive = zip::ZipArchive::new(Cursor::new(std::fs::read(path)?))?;
+        Ok(Self { archive, changed: BTreeMap::new() })
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.changed.contains_key(name) || self.archive.index_for_name(name).is_some()
+    }
+
+    pub fn part(&mut self, name: &str) -> Result<Vec<u8>> {
+        if let Some(data) = self.changed.get(name) {
+            return Ok(data.clone());
+        }
+        let entry = self
+            .archive
+            .by_name(name)
+            .map_err(|_| OfficeCoreError::Invalid(format!("the file has no part named {name}")))?;
+        let mut data = Vec::new();
+        entry.take(MAX_PART_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_PART_BYTES {
+            return Err(OfficeCoreError::Invalid(format!("{name} is too large to edit safely")));
+        }
+        Ok(data)
+    }
+
+    /// An XML part's text, without any byte-order mark.
+    pub fn text(&mut self, name: &str) -> Result<String> {
+        let text = String::from_utf8(self.part(name)?)
+            .map_err(|_| OfficeCoreError::Invalid(format!("{name} is not UTF-8")))?;
+        Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+    }
+
+    pub fn set(&mut self, name: &str, data: impl Into<Vec<u8>>) {
+        self.changed.insert(name.to_string(), data.into());
+    }
+
+    /// Adds a part and declares its content type.
+    pub fn add(&mut self, name: &str, content_type: &str, data: impl Into<Vec<u8>>) -> Result<()> {
+        let entry = format!(
+            r#"<Override PartName="/{}" ContentType="{content_type}"/>"#,
+            xml::escape(name)
+        );
+        self.declare_type(&entry)?;
+        self.set(name, data);
+        Ok(())
+    }
+
+    /// Declares the content type for every part with this file extension,
+    /// unless the package already does.
+    pub fn declare_extension(&mut self, extension: &str, content_type: &str) -> Result<()> {
+        let source = self.text(CONTENT_TYPES)?;
+        let declared = Tree::parse(&source)?.root().children().any(|e| {
+            e.is(CONTENT_TYPES_NS, "Default")
+                && e.attr("Extension").is_some_and(|known| known.eq_ignore_ascii_case(extension))
+        });
+        if declared {
+            return Ok(());
+        }
+        self.declare_type(&format!(
+            r#"<Default Extension="{extension}" ContentType="{content_type}"/>"#
+        ))
+    }
+
+    fn declare_type(&mut self, entry: &str) -> Result<()> {
+        self.append_to_root(CONTENT_TYPES, CONTENT_TYPES_NS, entry)
+    }
+
+    /// Appends one element to the root of a part that uses a single
+    /// namespace, normally declared as the default.
+    fn append_to_root(&mut self, part: &str, namespace: &str, entry: &str) -> Result<()> {
+        let source = self.text(part)?;
+        let tree = Tree::parse(&source)?;
+        let declarations = tree.root().declarations(&[("", namespace)]);
+        let entry = entry.replacen(' ', &format!("{declarations} "), 1);
+        let edited = xml::apply(&source, vec![tree.root().append(entry)]);
+        self.set(part, edited);
+        Ok(())
+    }
+
+    /// A part's relationships; `""` means the package itself.
+    pub fn relationships(&mut self, part: &str) -> Result<Vec<Relationship>> {
+        let rels = rels_name(part);
+        if !self.contains(&rels) {
+            return Ok(Vec::new());
+        }
+        let source = self.text(&rels)?;
+        let tree = Tree::parse(&source)?;
+        let entries = tree.root().children().filter(|e| e.is(RELATIONSHIPS_NS, "Relationship"));
+        Ok(entries
+            .map(|e| {
+                let external = e.attr("TargetMode").as_deref() == Some("External");
+                let raw = e.attr("Target").unwrap_or_default();
+                Relationship {
+                    id: e.attr("Id").unwrap_or_default(),
+                    kind: e.attr("Type").unwrap_or_default(),
+                    target: if external { raw } else { resolve(part, &raw) },
+                    external,
+                }
+            })
+            .collect())
+    }
+
+    /// The part `part` points to through its first relationship of `kind`
+    /// (the last segment of the type, such as `styles`).
+    pub fn related(&mut self, part: &str, kind: &str) -> Result<Option<String>> {
+        let wanted = format!("{REL}/{kind}");
+        let found = self.relationships(part)?.into_iter().find(|r| r.kind == wanted && !r.external);
+        Ok(found.map(|r| r.target))
+    }
+
+    /// The document, workbook or presentation part.
+    pub fn main_part(&mut self) -> Result<String> {
+        self.related("", "officeDocument")?.ok_or_else(|| {
+            OfficeCoreError::Invalid(
+                "the file has no main document part (Strict Open XML files can't be edited; \
+                 save it as a regular Office file first)"
+                    .into(),
+            )
+        })
+    }
+
+    /// Links `part` to `target` and returns the new relationship's id.
+    pub fn relate(&mut self, part: &str, kind: &str, target: &str) -> Result<String> {
+        let used: Vec<String> = self.relationships(part)?.into_iter().map(|r| r.id).collect();
+        let id = (1..).map(|n| format!("rId{n}")).find(|id| !used.contains(id)).unwrap();
+        let rels = rels_name(part);
+        if !self.contains(&rels) {
+            let empty = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                 <Relationships xmlns=\"{RELATIONSHIPS_NS}\"></Relationships>"
+            );
+            self.set(&rels, empty);
+        }
+        let entry = format!(
+            r#"<Relationship Id="{id}" Type="{REL}/{kind}" Target="{}"/>"#,
+            xml::escape(&relative(part, target))
+        );
+        self.append_to_root(&rels, RELATIONSHIPS_NS, &entry)?;
+        Ok(id)
+    }
+
+    /// The first free name of the form `{prefix}{n}{suffix}`. Part names
+    /// are case-insensitive, and numbers are shared across extensions.
+    pub fn unused_name(&self, prefix: &str, suffix: &str) -> String {
+        let used = |n: u32| {
+            let stem = format!("{prefix}{n}.").to_ascii_lowercase();
+            let names = self.archive.file_names().chain(self.changed.keys().map(String::as_str));
+            names.into_iter().any(|name| name.to_ascii_lowercase().starts_with(&stem))
+        };
+        let n = (1..).find(|&n| !used(n)).unwrap();
+        format!("{prefix}{n}{suffix}")
+    }
+
+    /// Saves to a new file, failing if `dest` exists.
+    pub fn save_new(self, dest: impl AsRef<Path>) -> Result<()> {
+        let staged = StagedFile::for_new(dest.as_ref())?;
+        self.write_verified(staged.path())?;
+        staged.create_new()
+    }
+
+    /// Saves over `dest`, which is only replaced once the result passes.
+    pub fn save_over(self, dest: impl AsRef<Path>) -> Result<()> {
+        let staged = StagedFile::new(dest.as_ref())?;
+        self.write_verified(staged.path())?;
+        staged.replace()
+    }
+
+    fn write_verified(mut self, path: &Path) -> Result<()> {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path)?);
+        let options = SimpleFileOptions::default();
+        for i in 0..self.archive.len() {
+            let entry = self.archive.by_index_raw(i)?;
+            match self.changed.get(entry.name()) {
+                Some(data) => {
+                    writer.start_file(entry.name(), options)?;
+                    writer.write_all(data)?;
+                }
+                None => writer.raw_copy_file(entry)?,
+            }
+        }
+        for (name, data) in &self.changed {
+            if self.archive.index_for_name(name).is_none() {
+                writer.start_file(name.as_str(), options)?;
+                writer.write_all(data)?;
+            }
+        }
+        writer.finish()?;
+        self.verify(path)
+    }
+
+    /// Re-reads the saved file and compares it with what was intended.
+    fn verify(&mut self, path: &Path) -> Result<()> {
+        let mut saved = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        let (mut missing, mut suspicious) = (Vec::new(), Vec::new());
+        for i in 0..self.archive.len() {
+            let original = self.archive.by_index_raw(i)?;
+            let name = original.name().to_string();
+            match saved.index_for_name(&name) {
+                None => missing.push(name),
+                Some(_) if self.changed.contains_key(&name) => {}
+                Some(index) => {
+                    let copy = saved.by_index_raw(index)?;
+                    if (copy.crc32(), copy.size()) != (original.crc32(), original.size()) {
+                        suspicious.push(format!("{name}: changed, but wasn't edited"));
+                    }
+                }
+            }
+        }
+        for (name, intended) in &self.changed {
+            let Some(index) = saved.index_for_name(name) else {
+                missing.push(name.clone());
+                continue;
+            };
+            let mut written = Vec::new();
+            saved.by_index(index)?.read_to_end(&mut written)?;
+            if written != *intended {
+                suspicious.push(format!("{name}: not saved as intended"));
+            } else if name.ends_with(".xml") || name.ends_with(".rels") {
+                let parsed = std::str::from_utf8(&written).map(|text| Tree::parse(text).is_ok());
+                if parsed != Ok(true) {
+                    suspicious.push(format!("{name}: no longer valid XML"));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(OfficeCoreError::PartLoss { missing_parts: missing });
+        }
+        if !suspicious.is_empty() {
+            return Err(OfficeCoreError::SuspiciousPartChange { details: suspicious });
+        }
+        Ok(())
+    }
+}
+
+fn folder(part: &str) -> &str {
+    part.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn rels_name(part: &str) -> String {
+    let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let separator = if folder.is_empty() { "" } else { "/" };
+    format!("{folder}{separator}_rels/{file}.rels")
+}
+
+/// Resolves a relationship target against the part that holds it.
+fn resolve(part: &str, target: &str) -> String {
+    let mut segments: Vec<&str> = match target.strip_prefix('/') {
+        Some(_) => Vec::new(),
+        None => folder(part).split('/').filter(|s| !s.is_empty()).collect(),
+    };
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            name => segments.push(name),
+        }
+    }
+    segments.join("/")
+}
+
+/// The inverse of [`resolve`].
+fn relative(part: &str, target: &str) -> String {
+    let from: Vec<&str> = folder(part).split('/').filter(|s| !s.is_empty()).collect();
+    let to: Vec<&str> = target.split('/').collect();
+    let shared = from.iter().zip(&to[..to.len() - 1]).take_while(|(a, b)| a == b).count();
+    let mut out = vec![".."; from.len() - shared];
+    out.extend(&to[shared..]);
+    out.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relationship_targets_round_trip() {
+        for (part, target, written) in [
+            ("", "word/document.xml", "word/document.xml"),
+            ("word/document.xml", "word/media/image1.png", "media/image1.png"),
+            ("ppt/slides/slide1.xml", "ppt/slideLayouts/l.xml", "../slideLayouts/l.xml"),
+            ("word/document.xml", "customXml/item1.xml", "../customXml/item1.xml"),
+        ] {
+            assert_eq!(relative(part, target), written);
+            assert_eq!(resolve(part, written), target);
+        }
+        assert_eq!(resolve("ppt/slides/slide1.xml", "/ppt/media/a.png"), "ppt/media/a.png");
+        assert_eq!(rels_name(""), "_rels/.rels");
+        assert_eq!(rels_name("ppt/slides/slide1.xml"), "ppt/slides/_rels/slide1.xml.rels");
+    }
+}
