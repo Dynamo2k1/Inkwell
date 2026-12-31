@@ -1,16 +1,16 @@
 //! Read/write/edit surface for `.docx`.
 //!
-//! Reading and creating go through `office_oxide`. Structural edits patch
-//! the original package instead (see [`office_core::package`]), so nothing
-//! already in the document can be lost by an edit that adds to it.
+//! Reading and creating go through `office_oxide`. Edits patch the
+//! original package instead (see [`office_core::package`]), so nothing
+//! else in the document can be lost.
 
 mod document;
 mod markup;
+mod replace;
 
 use document::Document;
-use office_core::error::Result;
-use office_core::opc::{CreateSession, EditSession, ReadHandle};
-use office_oxide::docx::edit::EditableDocx;
+use office_core::error::{OfficeCoreError, Result};
+use office_core::opc::{CreateSession, ReadHandle};
 use office_oxide::docx::write::{DocxWriter, Run};
 use office_oxide::ir::DocumentIR;
 use std::path::Path;
@@ -106,22 +106,39 @@ pub fn append_paragraph(
     document.package.save_new(dest)
 }
 
-/// Run-aware find/replace on an existing `.docx`, in place via
-/// office_oxide's `EditableDocx::replace_text` (which operates on
-/// `document.xml`'s real run structure, not a naive text-join — fixing
-/// office-docs-mcp's run-boundary bug for whatever `office_oxide` itself
-/// handles correctly). Saves under the mandatory part-list-diff
-/// assertion: if office_oxide's save silently drops a part (its
-/// documented embedded-package/VML/OLE bugs), this call returns an error
-/// instead of a falsely-successful result.
-///
-/// Returns the number of replacements made.
-pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result<usize> {
-    let path = path.as_ref();
-    let mut session = EditSession::<EditableDocx>::open(path, |p| Ok(EditableDocx::open(p)?))?;
-    let count = session.editor_mut().replace_text(find, replace);
-    session.save(path, |editor, dest| Ok(editor.save(dest)?))?;
-    Ok(count)
+/// What [`replace_text`] did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplaceReport {
+    pub replacements: usize,
+    /// Matches left alone because they cross a link, tracked change, field,
+    /// tab or line break, or because Word fills in that text from elsewhere.
+    pub skipped: usize,
+}
+
+/// Replaces text in the body, headers, footers and notes of an existing
+/// `.docx`, in place. Finds text that Word has split into several runs, and
+/// gives the replacement the formatting its match started with. Matching is
+/// case-sensitive. Without a match the file isn't written at all.
+pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result<ReplaceReport> {
+    if find.is_empty() {
+        return Err(OfficeCoreError::Invalid("the text to find is empty".into()));
+    }
+    let mut document = Document::open(path)?;
+    let mut total = ReplaceReport::default();
+    let mut changed = false;
+    for part in document.stories(&["header", "footer", "footnotes", "endnotes"])? {
+        let (report, edited) = replace::replace(&document.package.text(&part)?, find, replace)?;
+        total.replacements += report.replacements;
+        total.skipped += report.skipped;
+        if let Some(edited) = edited {
+            document.package.set(&part, edited);
+            changed = true;
+        }
+    }
+    if changed {
+        document.package.save()?;
+    }
+    Ok(total)
 }
 
 /// Appends a table to the end of `source`, saving to the new file `dest`.

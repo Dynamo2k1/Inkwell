@@ -102,25 +102,31 @@ impl Document {
         Ok((page - left - right).max(1440) as u64)
     }
 
-    /// An id no drawing uses, in the body or in the parts shown with it.
-    pub fn next_drawing_id(&mut self) -> Result<u32> {
-        let stories = ["header", "footer", "footnotes", "endnotes", "comments"];
+    /// The main part and the parts of these kinds that belong to it.
+    pub fn stories(&mut self, kinds: &[&str]) -> Result<Vec<String>> {
         let mut parts = vec![self.part.clone()];
+        let mut seen: HashSet<String> = parts.iter().cloned().collect();
         for relationship in self.package.relationships(&self.part)? {
             let kind = relationship.kind.rsplit('/').next().unwrap_or_default();
-            let known = parts.contains(&relationship.target);
-            if stories.contains(&kind) && !relationship.external && !known {
+            if kinds.contains(&kind)
+                && !relationship.external
+                && self.package.contains(&relationship.target)
+                && seen.insert(relationship.target.clone())
+            {
                 parts.push(relationship.target);
             }
-            if parts.len() > MAX_STORIES {
-                break;
-            }
         }
+        if parts.len() > MAX_STORIES {
+            return Err(OfficeCoreError::Invalid("the document has too many headers to edit safely".into()));
+        }
+        Ok(parts)
+    }
+
+    /// An id no drawing uses, in the body or in the parts shown with it.
+    pub fn next_drawing_id(&mut self) -> Result<u32> {
+        let kinds = ["header", "footer", "footnotes", "endnotes", "comments"];
         let mut used = HashSet::new();
-        for part in &parts {
-            if !self.package.contains(part) {
-                continue;
-            }
+        for part in &self.stories(&kinds)? {
             let source = self.package.text(part)?;
             let tree = Tree::parse(&source)?;
             let ids = tree.root().descendants().filter(|e| e.is(WP, "docPr"));

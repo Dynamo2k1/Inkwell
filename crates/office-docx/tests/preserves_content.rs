@@ -170,3 +170,104 @@ fn image_ids_do_not_clash_with_headers() {
     let document = String::from_utf8(parts(&dest)["word/document.xml"].clone()).unwrap();
     assert!(document.contains(r#"<wp:docPr id="2""#), "{document}");
 }
+
+/// Replaces "old text" in a document whose body starts with `paragraphs`.
+fn replaced(paragraphs: &str, with: &str) -> (office_docx::ReplaceReport, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = altered_document(dir.path(), |xml| {
+        xml.replace("<w:body>", &format!("<w:body>{paragraphs}<!--end-->"))
+    });
+    let report = office_docx::replace_text(&path, "old text", with).unwrap();
+    let document = String::from_utf8(parts(&path)["word/document.xml"].clone()).unwrap();
+    let start = document.find("<w:body>").unwrap() + "<w:body>".len();
+    (report, document[start..document.find("<!--end-->").unwrap()].to_string())
+}
+
+const T: &str = r#"<w:t xml:space="preserve">"#;
+
+#[test]
+fn replaces_text_split_across_runs_and_keeps_formatting() {
+    let paragraph = "<w:p><w:r><w:t>An o</w:t></w:r><w:proofErr/><w:r><w:rPr><w:b/></w:rPr>\
+        <w:t>ld te</w:t></w:r><w:r><w:t>xt &amp; old text.</w:t></w:r></w:p>";
+    let (report, body) = replaced(paragraph, "<new>");
+    assert_eq!(report, office_docx::ReplaceReport { replacements: 2, skipped: 0 });
+    let expected = format!(
+        "<w:p><w:r>{T}An &lt;new&gt;</w:t></w:r><w:proofErr/><w:r><w:rPr><w:b/></w:rPr></w:r>\
+         <w:r>{T} &amp; &lt;new&gt;.</w:t></w:r></w:p>"
+    );
+    assert_eq!(body, expected);
+}
+
+#[test]
+fn line_breaks_and_tabs_in_a_replacement_become_word_ones() {
+    let (_, body) = replaced("<w:p><w:r><w:t>old text!</w:t></w:r></w:p>", "a\tb\nc");
+    let expected = format!(
+        "<w:p><w:r>{T}a</w:t><w:tab/>{T}b</w:t><w:br/>{T}c!</w:t></w:r></w:p>"
+    );
+    assert_eq!(body, expected);
+}
+
+/// Text that crosses a link or a tracked change has no single place to put
+/// the replacement, so it is counted for the caller instead of ignored.
+#[test]
+fn matches_that_cannot_be_replaced_safely_are_counted() {
+    for paragraph in [
+        r#"<w:p><w:r><w:t>old </w:t></w:r><w:hyperlink w:anchor="x"><w:r><w:t>text</w:t></w:r></w:hyperlink></w:p>"#,
+        r#"<w:p><w:r><w:t>old </w:t></w:r><w:ins w:id="1" w:author="A"><w:r><w:t>text</w:t></w:r></w:ins></w:p>"#,
+        r#"<w:p><w:r><w:t>old </w:t><w:footnoteReference w:id="2"/><w:t>text</w:t></w:r></w:p>"#,
+        r#"<w:sdt><w:sdtPr><w:dataBinding w:xpath="/a" w:storeItemID="{0}"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>old text</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+    ] {
+        let (report, body) = replaced(paragraph, "new");
+        assert_eq!(report, office_docx::ReplaceReport { replacements: 0, skipped: 1 }, "{paragraph}");
+        assert_eq!(body, paragraph);
+    }
+}
+
+#[test]
+fn text_inside_one_link_or_text_box_is_replaced_and_deleted_text_is_not() {
+    let link = r#"<w:p><w:hyperlink w:anchor="x"><w:r><w:t>old text</w:t></w:r></w:hyperlink><w:del w:id="1" w:author="A"><w:r><w:delText>old text</w:delText></w:r></w:del></w:p>"#;
+    let (report, body) = replaced(link, "new");
+    assert_eq!((report.replacements, report.skipped), (1, 0));
+    assert!(body.contains(&format!("{T}new</w:t>")) && body.contains("<w:delText>old text<"), "{body}");
+
+    // Word stores a text box twice; both copies change, but it is one match.
+    let text_box = "<w:txbxContent><w:p><w:r><w:t>old text</w:t></w:r></w:p></w:txbxContent>";
+    let text_box = format!(
+        r#"<w:p><w:r><w:t>old </w:t></w:r><w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wps">{text_box}</mc:Choice><mc:Fallback>{text_box}</mc:Fallback></mc:AlternateContent></w:r></w:p>"#
+    );
+    let (report, body) = replaced(&text_box, "new");
+    assert_eq!((report.replacements, report.skipped), (1, 0), "{body}");
+    assert_eq!(body.matches("new</w:t>").count(), 2, "{body}");
+}
+
+#[test]
+fn replacing_text_changes_only_the_parts_that_contain_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rich, path) = (rich_document(dir.path()), dir.path().join("with_header.docx"));
+    let mut package = office_core::package::Package::open(&rich).unwrap();
+    let kind = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+    let header = |text: &str| {
+        format!(r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:hdr>"#)
+    };
+    for (name, text) in [("word/header1.xml", "old text"), ("word/header2.xml", "other")] {
+        package.add(name, kind, header(text)).unwrap();
+        package.relate("word/document.xml", "header", name).unwrap();
+        // The same header can serve several sections.
+        package.relate("word/document.xml", "header", name).unwrap();
+    }
+    package.save_new(&path).unwrap();
+
+    let before = parts(&path);
+    let report = office_docx::replace_text(&path, "old text", "new").unwrap();
+    assert_eq!((report.replacements, report.skipped), (1, 0));
+    let after = parts(&path);
+    let changed: Vec<_> = before.keys().filter(|name| before.get(*name) != after.get(*name)).collect();
+    assert_eq!(changed, ["word/header1.xml"]);
+    assert_eq!(before.len(), after.len());
+
+    // Nothing to replace: the file isn't even rewritten.
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(office_docx::replace_text(&path, "not there", "x").unwrap().replacements, 0);
+    assert!(std::fs::read(&path).unwrap() == before);
+    assert!(office_docx::replace_text(&path, "", "x").is_err());
+}

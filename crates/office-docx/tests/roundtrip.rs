@@ -67,8 +67,8 @@ fn replace_text_preserves_all_parts() {
     // plan's verification step 3.
     let before_parts = list_zip_parts(&dest);
 
-    let count = office_docx::replace_text(&dest, "quick brown fox", "slow red hen").unwrap();
-    assert_eq!(count, 1);
+    let report = office_docx::replace_text(&dest, "quick brown fox", "slow red hen").unwrap();
+    assert_eq!(report.replacements, 1);
 
     let after_parts = list_zip_parts(&dest);
     assert_eq!(

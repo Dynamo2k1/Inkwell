@@ -318,10 +318,20 @@ impl OfficeMcp {
         }
     }
 
-    #[tool(description = "Run-aware find/replace on an existing .docx, in place, under office-rs's mandatory part-list-diff fidelity check.")]
+    #[tool(description = "Find and replace text in an existing .docx, in place: body, tables, text boxes, headers, footers and notes. Case-sensitive. Finds text that Word has split into differently formatted pieces; the replacement takes the formatting its match started with. Returns how many matches were replaced and how many had to be skipped. Changes are not tracked.")]
     async fn docx_replace_text(&self, Parameters(args): Parameters<ReplaceTextArgs>) -> CallToolResult {
         match office_docx::replace_text(&args.path, &args.find, &args.replace) {
-            Ok(count) => ok_json(json!({ "path": args.path, "replacements": count })),
+            Ok(report) => {
+                let mut result = json!({ "path": args.path, "replacements": report.replacements });
+                if report.skipped > 0 {
+                    result["skipped"] = json!(report.skipped);
+                    result["note"] = json!(
+                        "Skipped matches cross a link, tracked change, field, tab or line break, \
+                         or are filled in by Word from elsewhere. They were left as they were."
+                    );
+                }
+                ok_json(result)
+            }
             Err(e) => error_result(e),
         }
     }
