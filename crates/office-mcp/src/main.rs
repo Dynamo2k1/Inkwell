@@ -411,7 +411,7 @@ impl OfficeMcp {
         }
     }
 
-    #[tool(description = "Append a new slide to an existing .pptx, writing the result to `dest`. Rebuilds the deck from its own IR; element kinds beyond title/paragraph-text/table/image may be dropped on rebuild — see office-rs docs/adr/0001.")]
+    #[tool(description = "Append a new slide to an existing .pptx, writing the result to the new file `dest`. The slide uses the deck's own title and content layout; existing slides are preserved.")]
     async fn pptx_add_slide(&self, Parameters(args): Parameters<PptxAddSlideArgs>) -> CallToolResult {
         match office_pptx::add_slide(&args.source, &args.dest, args.slide.into_spec()) {
             Ok(()) => ok_json(json!({ "path": args.dest, "appended": true })),

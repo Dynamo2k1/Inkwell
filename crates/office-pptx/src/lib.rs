@@ -1,23 +1,18 @@
-//! Read/create/edit surface for `.pptx`, built entirely on `office-core`'s
-//! `opc` module.
+//! Read/create/edit surface for `.pptx`.
 //!
-//! Same honest scope boundary as `office-docx`: `office_oxide`'s PPTX
-//! edit API (`EditablePptx`) only supports run-aware text find/replace on
-//! an already-existing deck — it cannot add a slide, image, or table to a
-//! file that already exists. `add_slide`/`insert_image`/`insert_table`
-//! here are implemented as read-existing-IR, rebuild via `PptxWriter`,
-//! append the new content, save-to-a-new-path — the same
-//! rebuild-and-append strategy `office-docx::append_paragraph` uses, with
-//! the same stated gap: element kinds the rebuild path doesn't yet know
-//! how to re-emit (anything beyond title/paragraph-text/table/image) are
-//! preserved on read but dropped by a rebuild-based write. Stated here,
-//! not hidden — see `docs/adr/0001`.
+//! Reading and creating go through `office_oxide`. Structural edits patch
+//! the original package instead (see [`office_core::package`]): new slides
+//! use the deck's own layouts, and existing slides are never rewritten.
 
-use office_core::error::{OfficeCoreError, Result};
+mod deck;
+mod markup;
+
+use deck::Deck;
+use office_core::error::Result;
 use office_core::opc::{CreateSession, EditSession, ReadHandle};
 use office_oxide::ir::DocumentIR;
 use office_oxide::pptx::edit::EditablePptx;
-use office_oxide::pptx::write::{PptxWriter, Run};
+use office_oxide::pptx::write::PptxWriter;
 use std::path::Path;
 
 pub struct PptxRead {
@@ -29,16 +24,6 @@ pub struct PptxRead {
 pub fn read(path: impl AsRef<Path>) -> Result<PptxRead> {
     let handle = ReadHandle::open(path)?;
     Ok(PptxRead { plain_text: handle.plain_text(), markdown: handle.to_markdown(), ir: handle.to_ir() })
-}
-
-fn require_pptx(handle: &ReadHandle) -> Result<()> {
-    if handle.format() != office_oxide::DocumentFormat::Pptx {
-        return Err(OfficeCoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "source file is not a pptx",
-        )));
-    }
-    Ok(())
 }
 
 /// One slide's content for `create`.
@@ -74,45 +59,33 @@ fn apply_slide_spec(writer: &mut PptxWriter, spec: SlideSpec) {
     }
 }
 
-/// Appends a new slide to an existing deck by rebuilding every existing
-/// slide's title/bullet-text/table/image content via `PptxWriter` and
-/// then appending the new slide — see the module-level doc for the
-/// stated rebuild gap.
+/// Appends a slide to `source`, saving the result to the new file `dest`.
+/// The slide uses the deck's own layout, so it matches the slides around it.
 pub fn add_slide(source: impl AsRef<Path>, dest: impl AsRef<Path>, spec: SlideSpec) -> Result<()> {
-    let handle = ReadHandle::open(source.as_ref())?;
-    require_pptx(&handle)?;
-    let mut writer = PptxWriter::new();
-    rebuild_slides_from_ir(&mut writer, &handle.to_ir());
-    apply_slide_spec(&mut writer, spec);
-    let session = CreateSession::new(writer);
-    session.save(dest, |w, path| Ok(w.save(path)?))
+    let mut deck = Deck::open(source)?;
+    let slide = deck.add_text_slide(spec.title.as_deref(), &spec.bullets)?;
+    if let Some(notes) = &spec.notes {
+        deck.set_notes(&slide, notes)?;
+    }
+    deck.package.save_new(dest)
 }
 
-/// Inserts a table as a new slide appended to the deck (office_oxide has
-/// no "insert a table into an already-existing slide" primitive — tables
-/// are built per-slide at write time). Same rebuild-and-append strategy.
+/// Appends a slide holding a table to `source`, saving to the new file
+/// `dest`. Short rows are padded with empty cells.
 pub fn insert_table(
     source: impl AsRef<Path>,
     dest: impl AsRef<Path>,
     rows: Vec<Vec<String>>,
 ) -> Result<()> {
-    let handle = ReadHandle::open(source.as_ref())?;
-    require_pptx(&handle)?;
-    let mut writer = PptxWriter::new();
-    rebuild_slides_from_ir(&mut writer, &handle.to_ir());
-    let slide = writer.add_slide();
-    let table_rows: Vec<Vec<Vec<Run>>> = rows
-        .into_iter()
-        .map(|row| row.into_iter().map(|cell| vec![Run::new(cell)]).collect())
-        .collect();
-    slide.add_table(table_rows);
-    let session = CreateSession::new(writer);
-    session.save(dest, |w, path| Ok(w.save(path)?))
+    let mut deck = Deck::open(source)?;
+    let table = markup::table(&rows, deck.slide_size()?)?;
+    deck.add_blank_slide(&table)?;
+    deck.package.save_new(dest)
 }
 
-/// Inserts an image as a new slide appended to the deck, at absolute
-/// position `(x, y)` with size `(cx, cy)` (all in EMU — 914400 per inch).
-/// Same rebuild-and-append strategy as [`insert_table`].
+/// Appends a slide holding an image to `source`, at position `(x, y)` with
+/// size `(cx, cy)`, all in EMU (914400 per inch). Saves to the new file
+/// `dest`.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_image(
     source: impl AsRef<Path>,
@@ -124,113 +97,29 @@ pub fn insert_image(
     cx: u64,
     cy: u64,
 ) -> Result<()> {
-    let handle = ReadHandle::open(source.as_ref())?;
-    require_pptx(&handle)?;
-    let mut writer = PptxWriter::new();
-    rebuild_slides_from_ir(&mut writer, &handle.to_ir());
-    let slide = writer.add_slide();
-    slide.add_image(image_bytes, format, x, y, cx, cy);
-    let session = CreateSession::new(writer);
-    session.save(dest, |w, path| Ok(w.save(path)?))
+    let info = office_core::image::inspect(&image_bytes, &format)?;
+    let mut deck = Deck::open(source)?;
+    let part = deck.package.unused_name("ppt/media/image", &format!(".{}", info.extension));
+    deck.package.declare_extension(info.extension, info.content_type)?;
+    deck.package.set(&part, image_bytes);
+    let slide = deck.add_blank_slide("")?;
+    let relationship = deck.package.relate(&slide, "image", &part)?;
+    deck.add_shape(&slide, |id| markup::picture(id, &relationship, (x, y), (cx, cy)))?;
+    deck.package.save_new(dest)
 }
 
-/// Sets speaker notes on an existing deck's slide by index, via the same
-/// rebuild-and-append strategy (office_oxide's edit API has no
-/// in-place notes mutation for an already-existing pptx).
+/// Sets the speaker notes of the slide at `slide_index` (0-based), saving
+/// to the new file `dest`. Existing notes on that slide are replaced.
 pub fn set_notes(
     source: impl AsRef<Path>,
     dest: impl AsRef<Path>,
     slide_index: usize,
     notes: &str,
 ) -> Result<()> {
-    let handle = ReadHandle::open(source.as_ref())?;
-    require_pptx(&handle)?;
-    let ir = handle.to_ir();
-    if slide_index >= ir.sections.len() {
-        return Err(OfficeCoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("slide index {slide_index} out of range ({} slides)", ir.sections.len()),
-        )));
-    }
-    let mut writer = PptxWriter::new();
-    for (i, section) in ir.sections.iter().enumerate() {
-        let slide = writer.add_slide();
-        apply_section_to_slide(slide, section);
-        if i == slide_index {
-            slide.set_notes(notes);
-        }
-    }
-    let session = CreateSession::new(writer);
-    session.save(dest, |w, path| Ok(w.save(path)?))
-}
-
-fn rebuild_slides_from_ir(writer: &mut PptxWriter, ir: &DocumentIR) {
-    for section in &ir.sections {
-        let slide = writer.add_slide();
-        apply_section_to_slide(slide, section);
-    }
-}
-
-fn apply_section_to_slide(
-    slide: &mut office_oxide::pptx::write::SlideData,
-    section: &office_oxide::ir::Section,
-) {
-    use office_oxide::ir::Element;
-    if let Some(title) = &section.title {
-        slide.set_title(title);
-    }
-    for el in &section.elements {
-        match el {
-            Element::Paragraph(p) => {
-                let text = office_oxide::ir::inline_to_text(&p.content);
-                if !text.is_empty() {
-                    slide.add_text(&text);
-                }
-            }
-            Element::Table(t) => {
-                let table_rows: Vec<Vec<Vec<Run>>> = t
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        row.cells
-                            .iter()
-                            .map(|cell| {
-                                cell.content
-                                    .iter()
-                                    .filter_map(|e| match e {
-                                        Element::Paragraph(p) => {
-                                            Some(office_oxide::ir::inline_to_text(&p.content))
-                                        }
-                                        _ => None,
-                                    })
-                                    .map(Run::new)
-                                    .collect()
-                            })
-                            .collect()
-                    })
-                    .collect();
-                slide.add_table(table_rows);
-            }
-            _ => {
-                // Images, lists, text boxes and other element kinds
-                // don't yet have a rebuild path here — see the
-                // module-level doc's stated gap.
-            }
-        }
-    }
-    if let Some(notes_elements) = &section.speaker_notes {
-        let notes_text: String = notes_elements
-            .iter()
-            .filter_map(|e| match e {
-                Element::Paragraph(p) => Some(office_oxide::ir::inline_to_text(&p.content)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !notes_text.is_empty() {
-            slide.set_notes(&notes_text);
-        }
-    }
+    let mut deck = Deck::open(source)?;
+    let slide = deck.slide(slide_index)?;
+    deck.set_notes(&slide, notes)?;
+    deck.package.save_new(dest)
 }
 
 /// Run-aware find/replace on an existing `.pptx`, in place, under the

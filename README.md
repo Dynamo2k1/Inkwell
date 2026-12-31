@@ -4,9 +4,10 @@
 
 Inkwell is an MCP server (binary name `office-mcp`) that replaces `office-docs-mcp`. It wraps
 [`office_oxide`](https://crates.io/crates/office_oxide) and adds one guarantee office_oxide alone
-doesn't have: **every save is checked.** Before and after any edit, Inkwell snapshots the file's
-real zip part list; if a save silently drops something — a known, documented failure mode in the
-underlying library — that's a loud error, not a quiet corruption.
+doesn't have: **edits are checked, and untouched content stays untouched.** Structural docx and
+pptx edits patch the original file: every part the edit doesn't need is copied across still
+compressed, byte for byte. The result is written to a temporary file and re-read, and it only
+goes into place if nothing was lost. A failed edit leaves your original exactly as it was.
 
 ## What it actually does
 
@@ -36,15 +37,8 @@ slide).
   existing sheet. It cannot add sheets, set formatting, or set freeze panes on an existing file —
   those are only possible via `xlsx_create` (a brand-new workbook). Freeze panes has **no** write
   support anywhere, creation included — the underlying library simply doesn't have it.
-- **docx/pptx structural edits** (`docx_append_paragraph`, `docx_insert_table`,
-  `docx_insert_image`, `pptx_add_slide`, `pptx_insert_table`, `pptx_insert_image`) work by
-  rebuilding the whole document from its own structured representation and appending the new
-  content — they do not patch the file in place. The rebuild only knows how to re-emit
-  paragraphs/tables/images/lists (docx) or title/paragraph-text/tables (pptx). Reading a file
-  (`docx_read`/`pptx_read`) always preserves everything; a *structural* edit can drop element
-  kinds the rebuild path doesn't know about yet (footnotes, text boxes, complex layouts). Plain
-  find/replace (`docx_replace_text`) edits in place and does not have this limitation.
-  See `docs/adr/0001` for the full reasoning.
+- **docx/pptx structural edits** add content at the end of the document or deck, and save to a
+  new file. Files in the Strict Open XML variant can be read but not edited this way.
 - Charts, macros/VBA, pivot table authoring, SmartArt, and animations are not supported for
   authoring in any mode.
 
@@ -52,7 +46,7 @@ slide).
 
 ```
 crates/
-  office-core/   office_oxide adapter + the mandatory part-list-diff fidelity assertion
+  office-core/   office_oxide adapter, in-place package editing, and the fidelity checks on save
   office-docx/   docx read/create/edit, built only on office-core
   office-xlsx/   xlsx read/create/edit, built only on office-core
   office-pptx/   pptx read/create/edit, built only on office-core
@@ -76,13 +70,13 @@ cargo run -p xtask -- fetch-fixtures      # verify fixture checksums
 cargo run -p xtask -- diff-report <file>  # inspect a file's part list by hand
 ```
 
-33 tests pass across the workspace, all against real fixtures (not synthetic bytes), including
-explicit part-list-preservation checks on every edit path.
+The tests include real Word and PowerPoint files, and check that each structural edit leaves every
+unrelated part of the file identical.
 
 ## Register with Claude Code
 
 ```bash
-claude mcp add inkwell -s user -- /path/to/office-rs/target/release/office-mcp
+claude mcp add inkwell -s user -- /path/to/Inkwell/target/release/office-mcp
 ```
 
 ## License

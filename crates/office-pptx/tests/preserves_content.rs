@@ -1,0 +1,142 @@
+//! Structural edits must add to a deck without disturbing anything already
+//! in it: every original part survives, and every part the edit had no
+//! reason to touch is byte-for-byte identical.
+
+use office_pptx::SlideSpec;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+}
+
+fn parts(path: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut entry = zip.by_index(i).unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            (entry.name().to_string(), data)
+        })
+        .collect()
+}
+
+/// Parts that change whenever a slide is added.
+const SLIDE_LIST: &[&str] =
+    &["ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "[Content_Types].xml"];
+
+fn assert_untouched(before: &Path, after: &Path, touched: &[&str]) {
+    let (before, after) = (parts(before), parts(after));
+    for (name, data) in &before {
+        let now = after.get(name).unwrap_or_else(|| panic!("{name} was dropped"));
+        if !touched.contains(&name.as_str()) {
+            assert!(now == data, "{name} changed but had no reason to");
+        }
+    }
+}
+
+fn text(xml: &[u8]) -> String {
+    String::from_utf8(xml.to_vec()).unwrap()
+}
+
+#[test]
+fn add_slide_preserves_deck_and_uses_its_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture("pptx_h2non_sample.pptx");
+    let dest = dir.path().join("out.pptx");
+
+    let spec = SlideSpec {
+        title: Some("Q&A".into()),
+        bullets: vec!["One".into(), "Two".into()],
+        notes: None,
+    };
+    office_pptx::add_slide(&source, &dest, spec).unwrap();
+
+    assert_untouched(&source, &dest, SLIDE_LIST);
+    let after = parts(&dest);
+    // "Title and Content" is slideLayout2 in this deck; its placeholders
+    // supply the position, font and bullet style.
+    assert!(text(&after["ppt/slides/_rels/slide2.xml.rels"]).contains("slideLayout2.xml"));
+    let slide = text(&after["ppt/slides/slide2.xml"]);
+    assert!(slide.contains(r#"<p:ph type="title"/>"#) && slide.contains(r#"<p:ph idx="1"/>"#), "{slide}");
+    let read = office_pptx::read(&dest).unwrap();
+    assert_eq!(read.ir.sections.len(), 2);
+    for expected in ["hello", "world", "Q&A", "One", "Two"] {
+        assert!(read.plain_text.contains(expected), "{expected} missing: {}", read.plain_text);
+    }
+}
+
+#[test]
+fn images_and_tables_preserve_earlier_slides() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture("pptx_h2non_sample.pptx");
+    let (first, second, third) =
+        (dir.path().join("1.pptx"), dir.path().join("2.pptx"), dir.path().join("3.pptx"));
+    let png = std::fs::read(fixture("tiny_red.png")).unwrap();
+
+    use office_oxide::ir::ImageFormat::Png;
+    office_pptx::insert_image(&source, &first, png.clone(), Png, 0, 0, 914_400, 914_400).unwrap();
+    assert_untouched(&source, &first, SLIDE_LIST);
+
+    let rows = vec![vec!["Region".into(), "Sales".into()], vec!["North".into(), "R&D".into()]];
+    office_pptx::insert_table(&first, &second, rows).unwrap();
+    assert_untouched(&first, &second, SLIDE_LIST);
+
+    office_pptx::insert_image(&second, &third, png.clone(), Png, 0, 0, 914_400, 914_400).unwrap();
+    assert_untouched(&second, &third, SLIDE_LIST);
+
+    let images = parts(&third).into_iter().filter(|(n, d)| n.starts_with("ppt/media/") && *d == png);
+    assert_eq!(images.count(), 2);
+    let read = office_pptx::read(&third).unwrap();
+    assert_eq!(read.ir.sections.len(), 4);
+    assert!(read.plain_text.contains("hello") && read.plain_text.contains("R&D"));
+}
+
+#[test]
+fn set_notes_preserves_slides_and_replaces_existing_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture("pptx_h2non_sample.pptx");
+    let (first, second) = (dir.path().join("1.pptx"), dir.path().join("2.pptx"));
+
+    office_pptx::set_notes(&source, &first, 0, "Pause here\nThen Q&A").unwrap();
+    let mut touched = SLIDE_LIST.to_vec();
+    touched.push("ppt/slides/_rels/slide1.xml.rels");
+    assert_untouched(&source, &first, &touched);
+    let after = parts(&first);
+    assert!(after.contains_key("ppt/notesMasters/notesMaster1.xml"), "notes need a notes master");
+    let presentation = text(&after["ppt/presentation.xml"]);
+    let position = |tag: &str| presentation.find(tag).unwrap_or_else(|| panic!("no {tag}"));
+    assert!(position("<p:sldMasterIdLst") < position("<p:notesMasterIdLst"));
+    assert!(position("<p:notesMasterIdLst") < position("<p:sldIdLst"));
+
+    office_pptx::set_notes(&first, &second, 0, "Second version").unwrap();
+    assert_untouched(&first, &second, &["ppt/notesSlides/notesSlide1.xml"]);
+    let read = office_pptx::read(&second).unwrap().plain_text;
+    assert!(read.contains("hello") && read.contains("Second version"), "{read}");
+    assert!(!read.contains("Pause here"), "{read}");
+}
+
+/// PowerPoint lists every slide again in a deck divided into sections.
+#[test]
+fn added_slides_join_the_last_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, dest) = (dir.path().join("in.pptx"), dir.path().join("out.pptx"));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
+    let sections = r#"<p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main"><p14:section name="A" id="{0E1D5CB0-0000-4000-8000-000000000001}"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>"#;
+    for (name, data) in parts(&fixture("pptx_h2non_sample.pptx")) {
+        let data = match name.as_str() {
+            "ppt/presentation.xml" => text(&data).replace("</p:extLst>", sections).into_bytes(),
+            _ => data,
+        };
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+
+    office_pptx::add_slide(&source, &dest, SlideSpec::default()).unwrap();
+
+    let presentation = text(&parts(&dest)["ppt/presentation.xml"]);
+    assert!(presentation.contains(r#"<p14:sldId id="256"/><p14:sldId id="257"/>"#), "{presentation}");
+}

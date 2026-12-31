@@ -75,19 +75,27 @@ paragraphs/runs/table cells before and after an edit that should not have remove
 built in Phase 0. If a future fidelity regression surfaces that this gap would have caught, that
 is the trigger to build it, not a surprise.
 
-## A second gap: office_oxide's edit API is narrower than its write API
+## Structural edits patch the package (revised December 2026)
 
-While implementing `office-docx`/`office-pptx`, it became clear `office_oxide`'s *edit* types
-(`EditableDocx`, `EditablePptx`) only support run-aware text find/replace on an already-existing
-file — not structural insertion (new paragraphs, tables, images, slides). Structural writes to
-an existing file are implemented here as **read-existing-IR, rebuild via the writer type
-(`DocxWriter`/`PptxWriter`), append the new content, save to a (possibly new) path** — see
-`rebuild_body_from_ir` in `office-docx` and `rebuild_slides_from_ir`/`apply_section_to_slide` in
-`office-pptx`. This rebuild path only knows how to re-emit a subset of `Element` variants
-(paragraphs, tables, images, lists for docx; title/paragraph-text/table for pptx) — any other
-element kind present in the source document is preserved by the *read* side (so `docx_read`/
-`pptx_read` never lose it) but **is dropped by a rebuild-based structural write**. This is
-flagged inline in both crates' doc comments and in `office-mcp`'s tool descriptions, not hidden.
+`office_oxide`'s edit types only replace text; they cannot insert paragraphs, tables, images or
+slides, and its `EditablePackage` cannot add relationships or content types. Phase 0 worked around
+this by rebuilding the file from the IR. That silently dropped headings, bullets, images, themes,
+numbering and settings, and because a rebuild counted as a new file, the save check never ran.
+
+Structural docx and pptx edits now go through `office_core::package::Package`:
+
+- Untouched parts are copied still compressed, so they are identical by construction, including
+  parts nothing here understands.
+- `office_core::xml::Tree` records where each element sits in the source, so new markup is spliced
+  into the original XML rather than re-serialising it.
+- The saved file is re-read before it goes into place: untouched parts are compared by size and
+  CRC, edited parts must hold exactly what was intended and be well-formed.
+- Reads are capped, and so are element and namespace counts, because files may be hostile.
+
+Rejected: extending the rebuild to more element kinds. It would always lag behind what real files
+contain, and would fail silently each time.
+
+## A second gap: xlsx edits
 
 `office_oxide`'s XLSX edit type (`EditableXlsx`) is narrower still: it can only set individual
 cell *values* on a sheet that already exists. It cannot add/rename/reorder sheets, set column
