@@ -86,4 +86,5 @@ claude mcp add inkwell -s user -- /path/to/Inkwell/target/release/office-mcp
 
 ## License
 
-MIT.
+[MIT](LICENSE). The test fixtures come from other MIT-licensed projects; see
+`tests/fixtures/MANIFEST.toml`.

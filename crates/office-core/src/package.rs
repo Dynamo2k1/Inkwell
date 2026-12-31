@@ -7,15 +7,16 @@
 
 use crate::error::{OfficeCoreError, Result};
 use crate::opc::StagedFile;
+use crate::structure::faults;
 use crate::xml::{self, Element, Tree};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
-const CONTENT_TYPES: &str = "[Content_Types].xml";
-const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
-const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+pub(crate) const CONTENT_TYPES: &str = "[Content_Types].xml";
+pub(crate) const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+pub(crate) const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 /// Prefix of every relationship type the format crates use.
 pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -26,6 +27,7 @@ const MAX_XML_BYTES: usize = 256 << 20;
 /// For all the parts one edit reads. Many parts could each stay within the
 /// limits above and still add up to far too much.
 const MAX_TOTAL_BYTES: u64 = 2 << 30;
+const MAX_PARTS: usize = 100_000;
 
 type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
 
@@ -54,6 +56,9 @@ impl Package {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path)?))?;
+        if archive.len() > MAX_PARTS {
+            return Err(OfficeCoreError::Invalid("the file has too many parts to edit safely".into()));
+        }
         // Copying shared data once per entry could turn a small file into
         // an enormous one. Office never writes files like that.
         if archive.has_overlapping_files()? {
@@ -364,6 +369,11 @@ impl Package {
         if !missing.is_empty() {
             return Err(OfficeCoreError::PartLoss { missing_parts: missing });
         }
+        let after = faults(&mut saved)?;
+        if !after.is_empty() {
+            let before = faults(&mut self.archive)?;
+            suspicious.extend(after.difference(&before).cloned());
+        }
         if !suspicious.is_empty() {
             return Err(OfficeCoreError::SuspiciousPartChange { details: suspicious });
         }
@@ -382,7 +392,7 @@ fn rels_name(part: &str) -> String {
 }
 
 /// Resolves a relationship target against the part that holds it.
-fn resolve(part: &str, target: &str) -> String {
+pub(crate) fn resolve(part: &str, target: &str) -> String {
     let mut segments: Vec<&str> = match target.strip_prefix('/') {
         Some(_) => Vec::new(),
         None => folder(part).split('/').filter(|s| !s.is_empty()).collect(),
@@ -554,5 +564,62 @@ mod tests {
         }
         let error = package.part("b.xml").unwrap_err();
         assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    /// Each edit leaves behind something Office would report as damage.
+    #[test]
+    fn refuses_to_save_a_package_that_no_longer_fits_together() {
+        type Break = fn(&mut Package);
+        let cases: [(&str, Break); 6] = [
+            ("xl/new.bin", |p| p.set("xl/new.bin", "no content type")),
+            ("links to gone.xml", |p| {
+                p.relate("xl/w.xml", "a", "xl/gone.xml").unwrap();
+            }),
+            ("xl/ghost.xml", |p| {
+                p.add("xl/ghost.xml", "a", "<a/>").unwrap();
+                p.changed.remove("xl/ghost.xml");
+            }),
+            ("r1", |p| {
+                let rels = p.text("xl/_rels/w.xml.rels").unwrap();
+                p.set("xl/_rels/w.xml.rels", rels.replace("r2", "r1"));
+            }),
+            ("XL/A.XML", |p| p.set("XL/A.XML", "<a/>")),
+            ("xml", |p| {
+                p.declare_type(r#"<Default Extension="xml" ContentType="b"/>"#).unwrap();
+                p.declare_type(r#"<Default Extension="XML" ContentType="c"/>"#).unwrap();
+            }),
+        ];
+        for (named, damage) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a");
+            sample(&path);
+            let before = std::fs::read(&path).unwrap();
+            let mut package = Package::open(&path).unwrap();
+            damage(&mut package);
+            let error = package.save().expect_err(named).to_string();
+            assert!(error.to_lowercase().contains(&named.to_lowercase()), "{named}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    /// Plenty of real files have small faults that Office puts up with.
+    #[test]
+    fn faults_that_were_already_there_do_not_block_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let rels = format!(
+            r#"<Relationships xmlns="{RELATIONSHIPS_NS}"><Relationship Id="r" Type="t" Target="gone.xml"/><Relationship Id="r" Type="t" Target="gone.xml"/></Relationships>"#
+        );
+        let types = format!(r#"<Types xmlns="{CONTENT_TYPES_NS}"/>"#);
+        write_zip(&path, &[
+            (CONTENT_TYPES, types.as_bytes()),
+            ("_rels/a.xml.rels", rels.as_bytes()),
+            ("_rels/b.xml.rels", b"not xml"),
+            ("a.xml", b"<a/>"),
+        ]);
+        let mut package = Package::open(&path).unwrap();
+        package.set("a.xml", "<a>new</a>");
+        package.save().unwrap();
+        assert_eq!(Package::open(&path).unwrap().text("a.xml").unwrap(), "<a>new</a>");
     }
 }
