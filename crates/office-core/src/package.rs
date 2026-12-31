@@ -28,6 +28,8 @@ const MAX_XML_BYTES: usize = 256 << 20;
 /// limits above and still add up to far too much.
 const MAX_TOTAL_BYTES: u64 = 2 << 30;
 const MAX_PARTS: usize = 100_000;
+/// Windows itself stops at 260 characters by default.
+const MAX_NAME: usize = 1_024;
 
 type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
 
@@ -56,6 +58,9 @@ impl Package {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path)?))?;
+        if archive.file_names().flatten().any(|name| name.len() > MAX_NAME) {
+            return Err(OfficeCoreError::Invalid("the file has a part with an overlong name".into()));
+        }
         if archive.len() > MAX_PARTS {
             return Err(OfficeCoreError::Invalid("the file has too many parts to edit safely".into()));
         }
@@ -621,5 +626,13 @@ mod tests {
         package.set("a.xml", "<a>new</a>");
         package.save().unwrap();
         assert_eq!(Package::open(&path).unwrap().text("a.xml").unwrap(), "<a>new</a>");
+    }
+
+    #[test]
+    fn refuses_absurdly_long_part_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[(&"a/".repeat(600), b"x")]);
+        assert!(Package::open(&path).is_err());
     }
 }
