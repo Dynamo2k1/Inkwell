@@ -20,7 +20,9 @@ const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/package/2006/r
 pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 /// No legitimate part comes close; a zip bomb does.
-const MAX_PART_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_PART_BYTES: u64 = 1 << 30;
+/// XML is held in memory as text and parsed, so it gets a lower limit.
+const MAX_XML_BYTES: usize = 256 << 20;
 
 pub struct Package {
     archive: zip::ZipArchive<Cursor<Vec<u8>>>,
@@ -65,7 +67,11 @@ impl Package {
 
     /// An XML part's text, without any byte-order mark.
     pub fn text(&mut self, name: &str) -> Result<String> {
-        let text = String::from_utf8(self.part(name)?)
+        let data = self.part(name)?;
+        if data.len() > MAX_XML_BYTES {
+            return Err(OfficeCoreError::Invalid(format!("{name} is too large to edit safely")));
+        }
+        let text = String::from_utf8(data)
             .map_err(|_| OfficeCoreError::Invalid(format!("{name} is not UTF-8")))?;
         Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
     }
@@ -255,11 +261,10 @@ impl Package {
             saved.by_index(index)?.read_to_end(&mut written)?;
             if written != *intended {
                 suspicious.push(format!("{name}: not saved as intended"));
-            } else if name.ends_with(".xml") || name.ends_with(".rels") {
-                let parsed = std::str::from_utf8(&written).map(|text| Tree::parse(text).is_ok());
-                if parsed != Ok(true) {
-                    suspicious.push(format!("{name}: no longer valid XML"));
-                }
+            } else if (name.ends_with(".xml") || name.ends_with(".rels"))
+                && !xml::is_well_formed(&written[..])
+            {
+                suspicious.push(format!("{name}: no longer valid XML"));
             }
         }
         if !missing.is_empty() {

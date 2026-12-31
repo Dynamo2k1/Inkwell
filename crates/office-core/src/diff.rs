@@ -16,6 +16,8 @@
 //! or valid XML that became non-well-formed).
 
 use crate::error::{OfficeCoreError, Result};
+use crate::package::MAX_PART_BYTES;
+use crate::xml::is_well_formed;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -40,12 +42,6 @@ fn looks_like_xml(name: &str) -> bool {
     name.ends_with(".xml") || name.ends_with(".rels")
 }
 
-fn is_well_formed_xml(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| {
-        crate::xml::Tree::parse(text.trim_start_matches('\u{feff}')).is_ok()
-    })
-}
-
 /// Snapshot every part in the OOXML zip container at `path`.
 ///
 /// This is deliberately a raw zip read with no office_oxide involvement —
@@ -56,13 +52,12 @@ pub fn snapshot(path: &Path) -> Result<PartMap> {
     let mut zip = ZipArchive::new(file)?;
     let mut parts = PartMap::new();
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
+        let entry = zip.by_index(i)?;
         let name = entry.name().to_string();
         let size = entry.size();
         let was_well_formed_xml = if looks_like_xml(&name) {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
-            is_well_formed_xml(&buf)
+            // Streamed and capped: the file may be hostile.
+            is_well_formed(std::io::BufReader::new(entry.take(MAX_PART_BYTES)))
         } else {
             // Not XML — this check doesn't apply; treat as trivially true
             // so it never falsely fires for binary parts (images, OLE,
@@ -215,18 +210,18 @@ mod tests {
     #[test]
     fn well_formed_checker_accepts_balanced_xml() {
         let xml = br#"<?xml version="1.0"?><root><a><b/></a><c>text</c></root>"#;
-        assert!(is_well_formed_xml(xml));
+        assert!(is_well_formed(&xml[..]));
     }
 
     #[test]
     fn well_formed_checker_rejects_unbalanced_xml() {
         let xml = br#"<?xml version="1.0"?><root><a><b></a></root>"#;
-        assert!(!is_well_formed_xml(xml));
+        assert!(!is_well_formed(&xml[..]));
     }
 
     #[test]
     fn well_formed_checker_rejects_truncated_xml() {
         let xml = br#"<?xml version="1.0"?><root><a><b>trunc"#;
-        assert!(!is_well_formed_xml(xml));
+        assert!(!is_well_formed(&xml[..]));
     }
 }

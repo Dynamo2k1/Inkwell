@@ -32,8 +32,26 @@ fn malformed(detail: impl std::fmt::Display) -> OfficeCoreError {
     OfficeCoreError::Invalid(format!("malformed XML: {detail}"))
 }
 
+fn too_complex(what: &str) -> OfficeCoreError {
+    OfficeCoreError::Invalid(format!("the document has too many XML {what} to edit safely"))
+}
+
+/// A few bytes of markup become a much larger node, so a small file could
+/// otherwise be crafted to use up all memory. Far above any real document.
+#[derive(Clone, Copy)]
+struct Limits {
+    elements: usize,
+    namespaces: usize,
+}
+
+const LIMITS: Limits = Limits { elements: 5_000_000, namespaces: 1_000 };
+
 impl<'a> Tree<'a> {
     pub fn parse(source: &'a str) -> Result<Self> {
+        Self::parse_within(source, LIMITS)
+    }
+
+    fn parse_within(source: &'a str, limits: Limits) -> Result<Self> {
         let mut reader = quick_xml::NsReader::from_str(source);
         let mut tree = Tree { source, nodes: Vec::new(), namespaces: vec![String::new()] };
         let mut open: Vec<usize> = Vec::new();
@@ -47,6 +65,9 @@ impl<'a> Tree<'a> {
                     let uri: &str = ns.0;
                     match tree.namespaces.iter().position(|known| known == uri) {
                         Some(index) => index,
+                        None if tree.namespaces.len() >= limits.namespaces => {
+                            return Err(too_complex("namespaces"));
+                        }
                         None => {
                             tree.namespaces.push(uri.to_string());
                             tree.namespaces.len() - 1
@@ -62,6 +83,9 @@ impl<'a> Tree<'a> {
             match event {
                 Event::Start(_) | Event::Empty(_) => {
                     let id = tree.nodes.len();
+                    if id >= limits.elements {
+                        return Err(too_complex("elements"));
+                    }
                     if open.is_empty() && id > 0 {
                         return Err(malformed("more than one root element"));
                     }
@@ -281,6 +305,29 @@ fn unescape(raw: &str) -> String {
     quick_xml::escape::unescape(raw).unwrap_or(Cow::Borrowed(raw)).into_owned()
 }
 
+/// Whether `input` is a complete XML document with balanced tags. Reads it
+/// as a stream, so memory use doesn't grow with the number of elements.
+pub fn is_well_formed(input: impl std::io::BufRead) -> bool {
+    let mut reader = quick_xml::Reader::from_reader(input);
+    let (mut depth, mut roots) = (0u64, 0u64);
+    let mut buffer = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(_)) => {
+                roots += u64::from(depth == 0);
+                depth += 1;
+            }
+            Ok(Event::Empty(_)) => roots += u64::from(depth == 0),
+            // The reader itself rejects end tags that don't match.
+            Ok(Event::End(_)) => depth -= 1,
+            Ok(Event::Eof) => return depth == 0 && roots == 1,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        buffer.clear();
+    }
+}
+
 /// Escapes text for use in element content or a quoted attribute, dropping
 /// control characters that XML 1.0 cannot represent at all.
 pub fn escape(text: &str) -> String {
@@ -330,6 +377,24 @@ mod tests {
     fn rejects_broken_documents() {
         for bad in ["", "<a>", "<a></b>", "<a/><b/>", "<a><b></a>", "<p:a/>", "<a"] {
             assert!(Tree::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_documents_built_to_exhaust_memory() {
+        let limits = Limits { elements: 3, namespaces: 3 };
+        assert!(Tree::parse_within("<a><b/><b/></a>", limits).is_ok());
+        assert!(Tree::parse_within("<a><b/><b/><b/></a>", limits).is_err());
+        let many = r#"<a><b xmlns="1"/><b xmlns="2"/><b xmlns="3"/></a>"#;
+        assert!(Tree::parse_within(many, Limits { elements: 10, namespaces: 3 }).is_err());
+    }
+
+    #[test]
+    fn streaming_check_agrees_with_the_parser() {
+        assert!(is_well_formed(DOC.as_bytes()));
+        assert!(is_well_formed(format!("\u{feff}{DOC}").as_bytes()));
+        for bad in ["", "text", "<a>", "<a></b>", "<a/><b/>", "<a><b></a>", "<a"] {
+            assert!(!is_well_formed(bad.as_bytes()), "accepted {bad:?}");
         }
     }
 
