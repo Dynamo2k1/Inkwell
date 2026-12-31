@@ -18,7 +18,7 @@ fn parts(path: &Path) -> BTreeMap<String, Vec<u8>> {
             let mut entry = zip.by_index(i).unwrap();
             let mut data = Vec::new();
             entry.read_to_end(&mut data).unwrap();
-            (entry.name().to_string(), data)
+            (entry.name().unwrap().into_owned(), data)
         })
         .collect()
 }
@@ -118,25 +118,62 @@ fn set_notes_preserves_slides_and_replaces_existing_notes() {
     assert!(!read.contains("Pause here"), "{read}");
 }
 
-/// PowerPoint lists every slide again in a deck divided into sections.
-#[test]
-fn added_slides_join_the_last_section() {
-    let dir = tempfile::tempdir().unwrap();
-    let (source, dest) = (dir.path().join("in.pptx"), dir.path().join("out.pptx"));
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
-    let sections = r#"<p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main"><p14:section name="A" id="{0E1D5CB0-0000-4000-8000-000000000001}"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>"#;
-    for (name, data) in parts(&fixture("pptx_h2non_sample.pptx")) {
-        let data = match name.as_str() {
-            "ppt/presentation.xml" => text(&data).replace("</p:extLst>", sections).into_bytes(),
-            _ => data,
-        };
+/// The real deck with some of its parts rewritten.
+fn altered_deck(dir: &Path, alter: impl Fn(&str, String) -> String) -> PathBuf {
+    let path = dir.join("in.pptx");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, mut data) in parts(&fixture("pptx_h2non_sample.pptx")) {
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            data = alter(&name, text(&data)).into_bytes();
+        }
         zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
         zip.write_all(&data).unwrap();
     }
     zip.finish().unwrap();
+    path
+}
+
+/// PowerPoint lists every slide again in a deck divided into sections.
+#[test]
+fn added_slides_join_the_last_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let sections = r#"<p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main"><p14:section name="A" id="{0E1D5CB0-0000-4000-8000-000000000001}"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>"#;
+    let source = altered_deck(dir.path(), |name, xml| match name {
+        "ppt/presentation.xml" => xml.replace("</p:extLst>", sections),
+        _ => xml,
+    });
+    let dest = dir.path().join("out.pptx");
 
     office_pptx::add_slide(&source, &dest, SlideSpec::default()).unwrap();
 
     let presentation = text(&parts(&dest)["ppt/presentation.xml"]);
     assert!(presentation.contains(r#"<p14:sldId id="256"/><p14:sldId id="257"/>"#), "{presentation}");
+}
+
+/// Repeats list entries far beyond any real deck, with the highest slide id
+/// taken so that a free one has to be searched for.
+#[test]
+fn oversized_lists_are_handled_quickly() {
+    const COUNT: u32 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let source = altered_deck(dir.path(), |name, xml| match name {
+        "ppt/presentation.xml" => {
+            let slide = |id| format!(r#"<p:sldId id="{id}" r:id="rId2"/>"#);
+            let slides: String = (256..256 + COUNT).chain([2_147_483_647]).map(slide).collect();
+            xml.replace(&slide(256), &slides)
+        }
+        "ppt/slideMasters/slideMaster1.xml" => {
+            let start = xml.find("<p:sldLayoutId ").unwrap();
+            let end = start + xml[start..].find("/>").unwrap() + 2;
+            let layouts = xml[start..end].repeat(COUNT as usize);
+            format!("{}{layouts}{}", &xml[..start], &xml[start..])
+        }
+        _ => xml,
+    });
+    let dest = dir.path().join("out.pptx");
+
+    office_pptx::add_slide(&source, &dest, SlideSpec::default()).unwrap();
+
+    let presentation = text(&parts(&dest)["ppt/presentation.xml"]);
+    assert!(presentation.contains(&format!(r#"<p:sldId id="{}" "#, 256 + COUNT)));
 }

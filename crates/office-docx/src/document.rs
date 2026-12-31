@@ -4,7 +4,15 @@ use crate::markup::{NAMESPACES, W, WP};
 use office_core::error::{OfficeCoreError, Result};
 use office_core::package::Package;
 use office_core::xml::{self, Element, Tree};
+use std::collections::HashSet;
 use std::path::Path;
+
+const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+/// Word refuses ids above these.
+const MAX_PARAGRAPH_ID: u32 = 0x7FFF_FFFF;
+const MAX_DRAWING_ID: u32 = 0x7FFF_FFFE;
+/// Headers, footers and notes to look through; real documents have dozens.
+const MAX_STORIES: usize = 1_000;
 
 pub struct Document {
     pub package: Package,
@@ -47,15 +55,18 @@ impl Document {
         let separator = if after_table && blocks.starts_with("<w:tbl>") { "<w:p/>" } else { "" };
 
         let declarations = body.declarations(NAMESPACES);
-        let blocks = format!("{separator}{blocks}");
+        let blocks = with_paragraph_ids(&format!("{separator}{blocks}"), body, &tree);
         let blocks = if declarations.is_empty() {
             blocks
         } else {
             // An unusual document binds our prefixes differently.
-            blocks
-                .replace("<w:p>", &format!("<w:p{declarations}>"))
-                .replace("<w:p/>", &format!("<w:p{declarations}/>"))
-                .replace("<w:tbl>", &format!("<w:tbl{declarations}>"))
+            let mut out = blocks;
+            for tag in ["<w:p>", "<w:p/>", "<w:p ", "<w:tbl>"] {
+                let end = &tag[tag.trim_end_matches(['>', '/', ' ']).len()..];
+                let name = &tag[..tag.len() - end.len()];
+                out = out.replace(tag, &format!("{name}{declarations}{end}"));
+            }
+            out
         };
         let edit = match section {
             Some(section) => section.insert_before(blocks),
@@ -91,12 +102,87 @@ impl Document {
         Ok((page - left - right).max(1440) as u64)
     }
 
-    /// An id no drawing in the document body uses.
+    /// An id no drawing uses, in the body or in the parts shown with it.
     pub fn next_drawing_id(&mut self) -> Result<u32> {
-        let source = self.package.text(&self.part)?;
-        let tree = Tree::parse(&source)?;
-        let ids = tree.root().descendants().filter(|e| e.is(WP, "docPr"));
-        let highest = ids.filter_map(|e| e.attr("id")?.parse::<u32>().ok()).max();
-        Ok(highest.unwrap_or(0).saturating_add(1))
+        let stories = ["header", "footer", "footnotes", "endnotes", "comments"];
+        let mut parts = vec![self.part.clone()];
+        for relationship in self.package.relationships(&self.part)? {
+            let kind = relationship.kind.rsplit('/').next().unwrap_or_default();
+            let known = parts.contains(&relationship.target);
+            if stories.contains(&kind) && !relationship.external && !known {
+                parts.push(relationship.target);
+            }
+            if parts.len() > MAX_STORIES {
+                break;
+            }
+        }
+        let mut used = HashSet::new();
+        for part in &parts {
+            if !self.package.contains(part) {
+                continue;
+            }
+            let source = self.package.text(part)?;
+            let tree = Tree::parse(&source)?;
+            let ids = tree.root().descendants().filter(|e| e.is(WP, "docPr"));
+            used.extend(ids.filter_map(|e| e.attr("id")?.parse::<u32>().ok()));
+        }
+        Ok(FreeIds::new(used, MAX_DRAWING_ID).next())
     }
+}
+
+/// Hands out ids that aren't taken: above the highest one in use, or from
+/// the lowest gaps once `max` is taken.
+struct FreeIds {
+    used: HashSet<u32>,
+    candidate: u32,
+    max: u32,
+}
+
+impl FreeIds {
+    fn new(used: HashSet<u32>, max: u32) -> Self {
+        let highest = used.iter().copied().filter(|&id| id <= max).max().unwrap_or(0);
+        Self { used, candidate: highest, max }
+    }
+
+    fn next(&mut self) -> u32 {
+        loop {
+            self.candidate = if self.candidate < self.max { self.candidate + 1 } else { 1 };
+            if self.used.insert(self.candidate) {
+                return self.candidate;
+            }
+        }
+    }
+}
+
+/// Gives new paragraphs and rows a `w14:paraId`, if the document uses them.
+/// Word may renumber every id in a file where some are missing, which breaks
+/// comment threads. Documents without ids are left that way.
+fn with_paragraph_ids(blocks: &str, body: Element, tree: &Tree) -> String {
+    let ids = tree.root().descendants().filter_map(|e| e.attr_ns(W14, "paraId"));
+    let used: HashSet<u32> = ids.filter_map(|id| u32::from_str_radix(&id, 16).ok()).collect();
+    let Some(prefix) = body.prefix_for(W14).filter(|_| !used.is_empty()) else {
+        return blocks.to_string();
+    };
+    let mut free = FreeIds::new(used, MAX_PARAGRAPH_ID);
+    let mut out = String::with_capacity(blocks.len() * 2);
+    let mut rest = blocks;
+    while let Some(at) = rest.find("<w:") {
+        let (before, tag) = rest.split_at(at);
+        out.push_str(before);
+        let name = ["<w:p", "<w:tr"].into_iter().find(|name| {
+            tag.strip_prefix(name).is_some_and(|after| after.starts_with(['>', '/']))
+        });
+        let name = match name {
+            Some(name) => {
+                out.push_str(&format!("{name} {prefix}:paraId=\"{:08X}\"", free.next()));
+                name
+            }
+            None => {
+                out.push_str("<w:");
+                "<w:"
+            }
+        };
+        rest = &tag[name.len()..];
+    }
+    out + rest
 }

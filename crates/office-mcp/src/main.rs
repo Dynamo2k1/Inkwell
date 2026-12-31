@@ -24,7 +24,6 @@
 use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::transport::stdio;
@@ -257,16 +256,10 @@ struct PptxSetNotesArgs {
 }
 
 #[derive(Clone)]
-struct OfficeMcp {
-    tool_router: ToolRouter<OfficeMcp>,
-}
+struct OfficeMcp;
 
 #[tool_router]
 impl OfficeMcp {
-    fn new() -> Self {
-        Self { tool_router: Self::tool_router() }
-    }
-
     #[tool(description = "Inspect any supported Office file: format, zip part list, core properties. Also the debug tool for understanding a part-list-diff fidelity failure.")]
     async fn office_inspect(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
         match office_core::opc::ReadHandle::open(&args.path) {
@@ -475,7 +468,7 @@ impl ServerHandler for OfficeMcp {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let service = OfficeMcp::new()
+    let service = OfficeMcp
         .serve(stdio())
         .await
         .map_err(|e| anyhow!("failed to start MCP server: {e}"))?;

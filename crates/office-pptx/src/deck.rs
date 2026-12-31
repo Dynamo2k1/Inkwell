@@ -4,12 +4,15 @@ use crate::markup::{self, A, NAMESPACES, P, R, Size};
 use office_core::error::{OfficeCoreError, Result};
 use office_core::package::Package;
 use office_core::xml::{self, Element, Tree};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const TYPE: &str = "application/vnd.openxmlformats-officedocument";
 /// Slide ids run from 256 up to, but not including, the master id range.
 const FIRST_SLIDE_ID: u32 = 256;
 const SLIDE_ID_LIMIT: u32 = 2_147_483_648;
+/// Large corporate templates have a hundred or so layouts per master.
+const MAX_LAYOUTS: usize = 1_000;
 
 pub struct Deck {
     pub package: Package,
@@ -43,30 +46,29 @@ impl Deck {
         Ok(Self { package, part })
     }
 
-    /// Slide parts in presentation order.
-    fn slides(&mut self) -> Result<Vec<String>> {
-        let relationships = self.package.relationships(&self.part)?;
+    /// The relationship id of each slide, in presentation order.
+    fn slide_links(&mut self) -> Result<Vec<String>> {
         let source = self.package.text(&self.part)?;
         let tree = Tree::parse(&source)?;
         let list = tree.root().child(P, "sldIdLst");
-        list.into_iter()
-            .flat_map(|list| list.children())
-            .filter(|e| e.is(P, "sldId"))
-            .map(|e| {
-                let id = e.attr_ns(R, "id").unwrap_or_default();
-                let found = relationships.iter().find(|r| r.id == id);
-                found
-                    .map(|r| r.target.clone())
-                    .ok_or_else(|| invalid(format!("the slide list has a broken link ({id})")))
-            })
-            .collect()
+        let slides = list.into_iter().flat_map(|l| l.children()).filter(|e| e.is(P, "sldId"));
+        Ok(slides.map(|e| e.attr_ns(R, "id").unwrap_or_default()).collect())
+    }
+
+    fn slide_part(&mut self, link: &str) -> Result<String> {
+        let relationships = self.package.relationships(&self.part)?;
+        let found = relationships.into_iter().find(|r| r.id == link);
+        found
+            .map(|r| r.target)
+            .ok_or_else(|| invalid(format!("the slide list has a broken link ({link})")))
     }
 
     pub fn slide(&mut self, index: usize) -> Result<String> {
-        let slides = self.slides()?;
-        slides.get(index).cloned().ok_or_else(|| {
-            invalid(format!("slide index {index} is out of range ({} slides, from 0)", slides.len()))
-        })
+        let links = self.slide_links()?;
+        let link = links.get(index).ok_or_else(|| {
+            invalid(format!("slide index {index} is out of range ({} slides, from 0)", links.len()))
+        })?;
+        self.slide_part(link)
     }
 
     fn size(&mut self, element: &str, default: Size) -> Result<Size> {
@@ -86,10 +88,11 @@ impl Deck {
     /// master if there are no slides.
     fn layouts(&mut self) -> Result<Vec<Layout>> {
         let mut master = None;
-        if let Some(last) = self.slides()?.last()
-            && let Some(layout) = self.package.related(last, "slideLayout")?
-        {
-            master = self.package.related(&layout, "slideMaster")?;
+        if let Some(link) = self.slide_links()?.last() {
+            let last = self.slide_part(link)?;
+            if let Some(layout) = self.package.related(&last, "slideLayout")? {
+                master = self.package.related(&layout, "slideMaster")?;
+            }
         }
         if master.is_none() {
             master = self.package.related(&self.part, "slideMaster")?;
@@ -97,15 +100,15 @@ impl Deck {
         let master = master.ok_or_else(|| invalid("the presentation has no slide master"))?;
 
         // The master lists its layouts in the order PowerPoint shows them.
-        let relationships = self.package.relationships(&master)?;
+        let links: HashMap<String, String> =
+            self.package.relationships(&master)?.into_iter().map(|r| (r.id, r.target)).collect();
         let source = self.package.text(&master)?;
         let tree = Tree::parse(&source)?;
         let list = tree.root().child(P, "sldLayoutIdLst");
         let ids = list.into_iter().flat_map(|l| l.children()).filter_map(|e| e.attr_ns(R, "id"));
-        let parts = ids.filter_map(|id| {
-            relationships.iter().find(|r| r.id == id).map(|r| r.target.clone())
-        });
-        parts.map(|part| self.layout(part)).collect()
+        let mut seen = HashSet::new();
+        let parts = ids.filter_map(|id| links.get(&id)).filter(|part| seen.insert(*part));
+        parts.take(MAX_LAYOUTS).map(|part| self.layout(part.clone())).collect()
     }
 
     fn layout(&mut self, part: String) -> Result<Layout> {
@@ -121,7 +124,9 @@ impl Deck {
             };
             if slot.is_none() {
                 let attributes = ["type", "orient", "sz", "idx"].iter().filter_map(|&name| {
-                    Some(format!(" {name}=\"{}\"", xml::escape(&ph.attr(name)?)))
+                    // The schema's values are all short words or numbers.
+                    let value = ph.attr(name).filter(|value| value.len() <= 32)?;
+                    Some(format!(" {name}=\"{}\"", xml::escape(&value)))
                 });
                 *slot = Some(format!("<p:ph{}/>", attributes.collect::<String>()));
             }
@@ -203,7 +208,7 @@ impl Deck {
         let tree = Tree::parse(&source)?;
         let root = tree.root();
         let list = root.child(P, "sldIdLst");
-        let used: Vec<u32> = list
+        let used: HashSet<u32> = list
             .into_iter()
             .flat_map(|l| l.children())
             .filter_map(|e| e.attr("id")?.parse().ok())

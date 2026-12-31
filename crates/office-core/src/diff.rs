@@ -53,7 +53,7 @@ pub fn snapshot(path: &Path) -> Result<PartMap> {
     let mut parts = PartMap::new();
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         let size = entry.size();
         let was_well_formed_xml = if looks_like_xml(&name) {
             // Streamed and capped: the file may be hostile.

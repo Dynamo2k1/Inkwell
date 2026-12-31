@@ -240,6 +240,19 @@ impl<'t> Element<'t> {
         std::iter::successors(Some(*self), |e| e.parent()).find_map(|e| e.attr(&declaration))
     }
 
+    /// A prefix bound to `namespace` here, if there is one.
+    pub fn prefix_for(&self, namespace: &str) -> Option<String> {
+        std::iter::successors(Some(*self), |e| e.parent()).find_map(|e| {
+            let tag = e.tag();
+            let found = tag.attributes().flatten().find_map(|a| {
+                let key: &str = a.key.as_ref();
+                let prefix = key.strip_prefix("xmlns:")?;
+                (unescape(&a.value) == namespace).then(|| prefix.to_string())
+            });
+            found.filter(|prefix| self.resolve(prefix).as_deref() == Some(namespace))
+        })
+    }
+
     /// The `xmlns` declarations a fragment placed inside this element needs
     /// for its prefixes to mean what it expects. Usually empty.
     pub fn declarations(&self, wanted: &[(&str, &str)]) -> String {

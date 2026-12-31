@@ -8,7 +8,7 @@
 use crate::error::{OfficeCoreError, Result};
 use crate::opc::StagedFile;
 use crate::xml::{self, Tree};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use zip::write::SimpleFileOptions;
@@ -167,7 +167,7 @@ impl Package {
 
     /// Links `part` to `target` and returns the new relationship's id.
     pub fn relate(&mut self, part: &str, kind: &str, target: &str) -> Result<String> {
-        let used: Vec<String> = self.relationships(part)?.into_iter().map(|r| r.id).collect();
+        let used: HashSet<String> = self.relationships(part)?.into_iter().map(|r| r.id).collect();
         let id = (1..).map(|n| format!("rId{n}")).find(|id| !used.contains(id)).unwrap();
         let rels = rels_name(part);
         if !self.contains(&rels) {
@@ -188,12 +188,17 @@ impl Package {
     /// The first free name of the form `{prefix}{n}{suffix}`. Part names
     /// are case-insensitive, and numbers are shared across extensions.
     pub fn unused_name(&self, prefix: &str, suffix: &str) -> String {
-        let used = |n: u32| {
-            let stem = format!("{prefix}{n}.").to_ascii_lowercase();
-            let names = self.archive.file_names().chain(self.changed.keys().map(String::as_str));
-            names.into_iter().any(|name| name.to_ascii_lowercase().starts_with(&stem))
-        };
-        let n = (1..).find(|&n| !used(n)).unwrap();
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let existing = self.archive.file_names().flatten();
+        let names = existing.chain(self.changed.keys().map(|name| name.as_str().into()));
+        let used: HashSet<String> = names
+            .filter_map(|name| {
+                let lower = name.to_ascii_lowercase();
+                let (number, _) = lower.strip_prefix(&prefix_lower)?.split_once('.')?;
+                Some(number.to_string())
+            })
+            .collect();
+        let n = (1..).find(|n: &u32| !used.contains(&n.to_string())).unwrap();
         format!("{prefix}{n}{suffix}")
     }
 
@@ -216,9 +221,10 @@ impl Package {
         let options = SimpleFileOptions::default();
         for i in 0..self.archive.len() {
             let entry = self.archive.by_index_raw(i)?;
-            match self.changed.get(entry.name()) {
+            let name = entry.name()?.into_owned();
+            match self.changed.get(&name) {
                 Some(data) => {
-                    writer.start_file(entry.name(), options)?;
+                    writer.start_file(name, options)?;
                     writer.write_all(data)?;
                 }
                 None => writer.raw_copy_file(entry)?,
@@ -240,13 +246,16 @@ impl Package {
         let (mut missing, mut suspicious) = (Vec::new(), Vec::new());
         for i in 0..self.archive.len() {
             let original = self.archive.by_index_raw(i)?;
-            let name = original.name().to_string();
+            let name = original.name()?.into_owned();
             match saved.index_for_name(&name) {
                 None => missing.push(name),
                 Some(_) if self.changed.contains_key(&name) => {}
                 Some(index) => {
-                    let copy = saved.by_index_raw(index)?;
-                    if (copy.crc32(), copy.size()) != (original.crc32(), original.size()) {
+                    let mut copy = saved.by_index(index)?;
+                    let expected = (original.crc32(), original.size());
+                    let same = (copy.crc32(), copy.size()) == expected;
+                    // Reading to the end checks the data against its CRC.
+                    if !same || std::io::copy(&mut copy, &mut std::io::sink()).is_err() {
                         suspicious.push(format!("{name}: changed, but wasn't edited"));
                     }
                 }

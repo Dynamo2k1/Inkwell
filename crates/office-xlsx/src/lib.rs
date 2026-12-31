@@ -76,7 +76,7 @@ impl CellSpec {
             || self.number_format_code.is_some()
     }
 
-    fn into_style(&self) -> CellStyle {
+    fn style(&self) -> CellStyle {
         let mut style = CellStyle::new();
         if self.bold {
             style = style.bold();
@@ -122,7 +122,7 @@ pub fn create(dest: impl AsRef<Path>, sheets: Vec<SheetSpec>) -> Result<()> {
         for (row_idx, row) in sheet.rows.into_iter().enumerate() {
             for (col_idx, cell) in row.into_iter().enumerate() {
                 if cell.has_style() {
-                    let style = cell.into_style();
+                    let style = cell.style();
                     let data = cell.into_cell_data();
                     sheet_data.set_cell_styled(row_idx, col_idx, data, style);
                 } else {

@@ -18,7 +18,7 @@ fn parts(path: &Path) -> BTreeMap<String, Vec<u8>> {
             let mut entry = zip.by_index(i).unwrap();
             let mut data = Vec::new();
             entry.read_to_end(&mut data).unwrap();
-            (entry.name().to_string(), data)
+            (entry.name().unwrap().into_owned(), data)
         })
         .collect()
 }
@@ -32,13 +32,17 @@ const BODY: &str = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>
 /// The real Word template with a heading, list, tracked change and content
 /// control in its body, plus a part no library knows about.
 fn rich_document(dir: &Path) -> PathBuf {
+    altered_document(dir, |xml| xml)
+}
+
+fn altered_document(dir: &Path, alter: impl Fn(String) -> String) -> PathBuf {
     let path = dir.join("rich.docx");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
     let options = zip::write::SimpleFileOptions::default();
     for (name, mut data) in parts(&fixture("docx_default_template.docx")) {
         if name == "word/document.xml" {
             let xml = String::from_utf8(data).unwrap();
-            data = xml.replace("<w:body>", &format!("<w:body>{BODY}")).into_bytes();
+            data = alter(xml.replace("<w:body>", &format!("<w:body>{BODY}"))).into_bytes();
         }
         zip.start_file(name, options).unwrap();
         zip.write_all(&data).unwrap();
@@ -113,4 +117,56 @@ fn insert_image_preserves_everything() {
     assert_only_added(&first, &second, &touched);
     let images = parts(&second).into_iter().filter(|(n, d)| n.starts_with("word/media/") && *d == png);
     assert_eq!(images.count(), 2);
+}
+
+/// If some paragraphs have ids and others don't, Word may renumber them all,
+/// which breaks comment threads and anything else that refers to them.
+#[test]
+fn added_paragraphs_get_unique_ids_when_the_document_uses_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = altered_document(dir.path(), |xml| {
+        // The highest valid id is taken, so the next one can't be max + 1.
+        xml.replacen("<w:p>", r#"<w:p w14:paraId="7FFFFFFF">"#, 1).replacen(
+            "<w:p>",
+            r#"<w:p w14:paraId="00000001">"#,
+            1,
+        )
+    });
+    let dest = dir.path().join("out.docx");
+    let rows = vec![vec!["a".into(), "b".into()], vec!["c".into(), String::new()]];
+    office_docx::insert_table(&source, &dest, rows).unwrap();
+
+    let document = String::from_utf8(parts(&dest)["word/document.xml"].clone()).unwrap();
+    let table = &document[document.find("<w:tbl>").unwrap()..];
+    let mut ids: Vec<u32> = document
+        .split(r#"w14:paraId=""#)
+        .skip(1)
+        .map(|rest| u32::from_str_radix(&rest[..8], 16).unwrap())
+        .collect();
+    // Two existing ids, then two rows and four cell paragraphs.
+    assert_eq!(ids.len(), 2 + 2 + 4, "{table}");
+    assert!(ids.iter().all(|id| (1..0x8000_0000).contains(id)), "{ids:x?}");
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 8, "ids are not unique: {ids:x?}");
+}
+
+#[test]
+fn image_ids_do_not_clash_with_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = std::fs::read(fixture("tiny_red.png")).unwrap();
+    let rich = rich_document(dir.path());
+    let (source, dest) = (dir.path().join("in.docx"), dir.path().join("out.docx"));
+
+    let mut package = office_core::package::Package::open(&rich).unwrap();
+    let header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Logo"/></wp:inline></w:drawing></w:r></w:p></w:hdr>"#;
+    let kind = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+    package.add("word/header1.xml", kind, header).unwrap();
+    package.relate("word/document.xml", "header", "word/header1.xml").unwrap();
+    package.save_new(&source).unwrap();
+
+    use office_oxide::ir::ImageFormat::Png;
+    office_docx::insert_image(&source, &dest, png, Png, None).unwrap();
+    let document = String::from_utf8(parts(&dest)["word/document.xml"].clone()).unwrap();
+    assert!(document.contains(r#"<wp:docPr id="2""#), "{document}");
 }

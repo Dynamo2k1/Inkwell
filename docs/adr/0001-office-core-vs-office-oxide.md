@@ -88,8 +88,7 @@ Structural docx and pptx edits now go through `office_core::package::Package`:
   parts nothing here understands.
 - `office_core::xml::Tree` records where each element sits in the source, so new markup is spliced
   into the original XML rather than re-serialising it.
-- The saved file is re-read before it goes into place: untouched parts are compared by size and
-  CRC, edited parts must hold exactly what was intended and be well-formed.
+- The saved file is re-read before it goes into place: untouched parts must match the original's size and CRC, edited parts must hold exactly what was intended and be well-formed.
 - Reads are capped, and so are element and namespace counts, because files may be hostile.
 
 Rejected: extending the rebuild to more element kinds. It would always lag behind what real files
@@ -112,8 +111,6 @@ have no write support anywhere in `office_oxide` v0.1.15, creation included** â€
 - The MCP tool surface is honest about what it can and cannot do per format, rather than
   advertising operations that silently no-op (see `office-mcp/src/main.rs`'s module doc for the
   three tools from the original plan's table that do not exist, and why).
-- Phase 1 (`office-legacy`, charts) and Phase 2 (live-automation tiers) build on `office-core`'s
-  existing `opc`/`diff` modules without needing to change them â€” raw zip-entry passthrough
-  (`office_core::opc::passthrough_raw_parts`) is already in place for Phase 1's known-buggy part
-  classes (embedded packages, VML, OLE), it is just not yet wired into any crate's write path
-  because Phase 0's fixtures didn't yet include a file exercising those bugs.
+- Later features build on `office_core::package` and `diff` without changing this guarantee.
+  Embedded packages, VML images and OLE objects need no special handling in structural edits,
+  because untouched parts are always copied as they are.
