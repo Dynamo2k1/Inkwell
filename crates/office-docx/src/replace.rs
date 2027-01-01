@@ -51,6 +51,11 @@ fn read<'t>(paragraph: Element<'t>, bound: &[Range<usize>]) -> Paragraph<'t> {
     Paragraph { segments, visible }
 }
 
+/// What a reader sees in a paragraph, as a find and replace matches it.
+pub fn visible_text(paragraph: Element) -> String {
+    read(paragraph, &[]).visible
+}
+
 /// Replaces `find` throughout a part. Returns the new source if anything
 /// changed.
 pub fn replace(

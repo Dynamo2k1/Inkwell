@@ -5,16 +5,22 @@
 //! else in the document can be lost.
 
 mod document;
+mod edit;
 mod markup;
+mod places;
 mod replace;
+mod view;
 
 use document::Document;
+pub use edit::{Operation, edit};
+pub use view::{View, ViewOptions, view};
 use office_core::error::{OfficeCoreError, Result};
 use office_core::opc::{CreateSession, ReadHandle};
-use office_core::text::Budget;
 pub use office_core::text::ReplaceReport;
 use office_oxide::docx::write::{DocxWriter, Run};
 use office_oxide::ir::DocumentIR;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use std::path::Path;
 
 /// Reads a `.docx` file and returns its structured IR (paragraphs,
@@ -37,15 +43,15 @@ pub fn read(path: impl AsRef<Path>) -> Result<DocxRead> {
     })
 }
 
-/// A single text run for `create`/`append_paragraph`, mirroring
-/// `office_oxide::docx::write::Run`'s builder surface without exposing
-/// the type itself in this crate's public signatures.
-#[derive(Debug, Clone, Default)]
+/// A stretch of text with one formatting.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct RunSpec {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Red, green and blue, such as FF0000.
     pub color_hex: Option<String>,
     pub font_size_pt: Option<f64>,
     pub font_name: Option<String>,
@@ -104,7 +110,7 @@ pub fn append_paragraph(
     alignment: Option<&str>,
 ) -> Result<()> {
     let mut document = Document::open(source)?;
-    document.append(&markup::paragraph(&runs, alignment)?)?;
+    document.append(&markup::paragraph(&runs, alignment, None)?)?;
     document.package.save_new(dest)
 }
 
@@ -117,22 +123,9 @@ pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result
         return Err(OfficeCoreError::Invalid("the text to find is empty".into()));
     }
     let mut document = Document::open(path)?;
-    let budget = Budget::default();
-    let mut total = ReplaceReport::default();
-    let mut changed = false;
-    for part in document.stories(&["header", "footer", "footnotes", "endnotes"])? {
-        let (report, edited) = replace::replace(&document.package.text(&part)?, find, replace, &budget)?;
-        total.replacements += report.replacements;
-        total.skipped += report.skipped;
-        if let Some(edited) = edited {
-            document.package.set(&part, edited);
-            changed = true;
-        }
-    }
-    if changed {
-        document.package.save()?;
-    }
-    Ok(total)
+    let report = document.replace(find, replace)?;
+    document.package.save()?;
+    Ok(report)
 }
 
 /// Appends a table to the end of `source`, saving to the new file `dest`.
@@ -143,8 +136,7 @@ pub fn insert_table(
     rows: Vec<Vec<String>>,
 ) -> Result<()> {
     let mut document = Document::open(source)?;
-    let styled = document.has_style("TableGrid")?;
-    let table = markup::table(&rows, styled, document.text_width()?)?;
+    let table = document.table(&rows)?;
     document.append(&table)?;
     document.package.save_new(dest)
 }
@@ -159,16 +151,9 @@ pub fn insert_image(
     format: office_oxide::ir::ImageFormat,
     alt_text: Option<String>,
 ) -> Result<()> {
-    let info = office_core::image::inspect(&image_bytes, &format)?;
+    office_core::image::inspect(&image_bytes, &format)?;
     let mut document = Document::open(source)?;
-    let size = info.fit_width(document.text_width()? * markup::EMU_PER_TWIP);
-    let id = document.next_drawing_id()?;
-
-    let part = document.package.unused_name("word/media/image", &format!(".{}", info.extension));
-    document.package.declare_extension(info.extension, info.content_type)?;
-    document.package.set(&part, image_bytes);
-    let relationship = document.package.relate(&document.part, "image", &part)?;
-
-    document.append(&markup::image(&relationship, id, size, alt_text.as_deref().unwrap_or("")))?;
+    let image = document.image(image_bytes, alt_text.as_deref().unwrap_or(""), None)?;
+    document.append(&image)?;
     document.package.save_new(dest)
 }

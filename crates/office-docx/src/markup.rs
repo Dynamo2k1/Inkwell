@@ -16,13 +16,18 @@ pub const NAMESPACES: &[(&str, &str)] = &[("w", W), ("wp", WP), ("r", R)];
 
 pub const EMU_PER_TWIP: u64 = 635;
 
-pub fn paragraph(runs: &[RunSpec], alignment: Option<&str>) -> Result<String> {
+/// `style` is the id of a paragraph style.
+pub fn paragraph(
+    runs: &[RunSpec],
+    alignment: Option<&str>,
+    style: Option<&str>,
+) -> Result<String> {
     let alignment = match alignment {
         None => "",
-        Some("left") => r#"<w:pPr><w:jc w:val="left"/></w:pPr>"#,
-        Some("center") => r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#,
-        Some("right") => r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#,
-        Some("justify") => r#"<w:pPr><w:jc w:val="both"/></w:pPr>"#,
+        Some("left") => r#"<w:jc w:val="left"/>"#,
+        Some("center") => r#"<w:jc w:val="center"/>"#,
+        Some("right") => r#"<w:jc w:val="right"/>"#,
+        Some("justify") => r#"<w:jc w:val="both"/>"#,
         Some(other) => {
             return Err(OfficeCoreError::Invalid(format!(
                 "unknown alignment {other:?} (use left, center, right or justify)"
@@ -30,7 +35,12 @@ pub fn paragraph(runs: &[RunSpec], alignment: Option<&str>) -> Result<String> {
         }
     };
     let runs = runs.iter().map(run).collect::<Result<String>>()?;
-    Ok(format!("<w:p>{alignment}{runs}</w:p>"))
+    let style = style.map(|id| format!(r#"<w:pStyle w:val="{}"/>"#, escape(id)));
+    let mut properties = style.unwrap_or_default() + alignment;
+    if !properties.is_empty() {
+        properties = format!("<w:pPr>{properties}</w:pPr>");
+    }
+    Ok(format!("<w:p>{properties}{runs}</w:p>"))
 }
 
 fn run(spec: &RunSpec) -> Result<String> {
@@ -74,7 +84,7 @@ fn run(spec: &RunSpec) -> Result<String> {
 }
 
 /// Run content for `text`, with line breaks and tabs as Word stores them.
-fn text(text: &str) -> String {
+pub fn text(text: &str) -> String {
     let mut out = String::new();
     for (i, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
         if i > 0 {

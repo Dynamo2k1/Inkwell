@@ -1,7 +1,9 @@
 //! What a package needs to know about an image: its real type and size.
 
 use crate::error::{OfficeCoreError, Result};
+use base64::Engine;
 use office_oxide::ir::ImageFormat;
+use std::io::Read;
 
 pub const EMU_PER_INCH: u64 = 914_400;
 /// Office places images without a stated resolution at 96 pixels per inch.
@@ -26,22 +28,58 @@ impl ImageInfo {
     }
 }
 
+/// Largest image to put in a document.
+const MAX_BYTES: u64 = 100 << 20;
+
+/// Where an image comes from: a file, or its contents.
+pub fn load(path: Option<&str>, base64: Option<&str>) -> Result<Vec<u8>> {
+    let invalid = |message: String| OfficeCoreError::Invalid(message);
+    match (path, base64) {
+        (Some(path), None) => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| invalid(format!("the image {path} can't be read: {e}")))?;
+            let mut data = Vec::new();
+            file.take(MAX_BYTES + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_BYTES {
+                return Err(invalid(format!("the image {path} is larger than 100 MB")));
+            }
+            Ok(data)
+        }
+        (None, Some(text)) => base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|e| invalid(format!("the image is not valid base64: {e}"))),
+        _ => Err(invalid("give the image either as a path or as base64".into())),
+    }
+}
+
+/// Works out what kind of image `data` is from its contents.
+pub fn identify(data: &[u8]) -> Result<ImageInfo> {
+    sniffed(data).map(|(_, info)| info)
+}
+
 /// Identifies `data`, failing if it isn't the `declared` format: Office
 /// shows a mislabelled image as a red cross.
 pub fn inspect(data: &[u8], declared: &ImageFormat) -> Result<ImageInfo> {
-    let (format, extension, content_type, size) = sniff(data).ok_or_else(|| {
-        OfficeCoreError::Invalid("the image data is damaged or not a supported format".into())
-    })?;
+    let (format, info) = sniffed(data)?;
     if std::mem::discriminant(&format) != std::mem::discriminant(declared) {
         return Err(OfficeCoreError::Invalid(format!(
-            "the image is {extension}, but was declared as {declared:?}"
+            "the image is {}, but was declared as {declared:?}",
+            info.extension
         )));
     }
-    let (width, height) = size;
+    Ok(info)
+}
+
+fn sniffed(data: &[u8]) -> Result<(ImageFormat, ImageInfo)> {
+    let (format, extension, content_type, (width, height)) = sniff(data).ok_or_else(|| {
+        OfficeCoreError::Invalid(
+            "the image is damaged or not a PNG, JPEG, GIF, TIFF, BMP, EMF or WMF".into(),
+        )
+    })?;
     if width == 0 || height == 0 {
         return Err(OfficeCoreError::Invalid("the image has no width or height".into()));
     }
-    Ok(ImageInfo { extension, content_type, width, height })
+    Ok((format, ImageInfo { extension, content_type, width, height }))
 }
 
 type Sniffed = (ImageFormat, &'static str, &'static str, (u64, u64));
