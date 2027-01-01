@@ -1,11 +1,15 @@
 //! An open `.pptx` package: its slides, layouts and notes.
 
 use crate::markup::{self, A, NAMESPACES, P, R, Size};
+use crate::replace;
+use office_core::edit::shorten;
 use office_core::error::{OfficeCoreError, Result};
 use office_core::package::Package;
+use office_core::text::{Budget, ReplaceReport};
 use office_core::xml::{self, Element, Tree};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 const TYPE: &str = "application/vnd.openxmlformats-officedocument";
 /// Slide ids run from 256 up to, but not including, the master id range.
@@ -20,6 +24,16 @@ pub struct Deck {
     pub package: Package,
     /// The presentation part, normally `ppt/presentation.xml`.
     part: String,
+    layouts: Option<Rc<Vec<Layout>>>,
+    /// For all the replacements of an edit together.
+    budget: Budget,
+}
+
+/// A slide in the deck's list. `part` is shared, since a damaged deck can
+/// list one slide any number of times.
+pub struct Slide {
+    pub id: u32,
+    pub part: Rc<str>,
 }
 
 fn invalid(message: impl Into<String>) -> OfficeCoreError {
@@ -29,6 +43,7 @@ fn invalid(message: impl Into<String>) -> OfficeCoreError {
 /// A layout's `type`, and its text placeholders as ready-made `<p:ph>`s.
 struct Layout {
     part: String,
+    name: String,
     kind: String,
     title: Option<String>,
     body: Option<String>,
@@ -45,7 +60,7 @@ impl Deck {
                  as a regular .pptx first)",
             ));
         }
-        Ok(Self { package, part })
+        Ok(Self { package, part, layouts: None, budget: Budget::default() })
     }
 
     /// The relationship id of each slide, in presentation order.
@@ -63,6 +78,47 @@ impl Deck {
         found
             .map(|r| r.target)
             .ok_or_else(|| invalid(format!("the slide list has a broken link ({link})")))
+    }
+
+    /// Every slide, in order.
+    pub fn slides(&mut self) -> Result<Vec<Slide>> {
+        let relationships = self.package.relationships(&self.part)?;
+        let targets: HashMap<String, Rc<str>> =
+            relationships.into_iter().map(|r| (r.id, r.target.into())).collect();
+        let source = self.package.text(&self.part)?;
+        let tree = Tree::parse(&source)?;
+        let list = tree.root().child(P, "sldIdLst");
+        let entries = list.into_iter().flat_map(|l| l.children()).filter(|e| e.is(P, "sldId"));
+        let slides: Vec<Slide> = entries
+            .map(|e| {
+                let link = e.attr_ns(R, "id").unwrap_or_default();
+                let part = targets.get(&link).cloned();
+                let id = e.attr("id").and_then(|id| id.parse().ok()).unwrap_or(0);
+                part.map(|part| Slide { id, part })
+                    .ok_or_else(|| invalid("the slide list has a broken link"))
+            })
+            .collect::<Result<_>>()?;
+        if slides.len() > MAX_PAGES {
+            return Err(invalid("the deck has too many slides"));
+        }
+        Ok(slides)
+    }
+
+    /// Replaces text on the slides and in their notes.
+    pub fn replace(&mut self, find: &str, with: &str) -> Result<ReplaceReport> {
+        if find.is_empty() {
+            return Err(invalid("the text to find is empty"));
+        }
+        let mut total = ReplaceReport::default();
+        for part in self.slides_and_notes()? {
+            let (report, edited) = replace::replace(&self.package.text(&part)?, find, with, &self.budget)?;
+            total.replacements += report.replacements;
+            total.skipped += report.skipped;
+            if let Some(edited) = edited {
+                self.package.set(&part, edited);
+            }
+        }
+        Ok(total)
     }
 
     /// Every slide part and its notes, in deck order.
@@ -110,7 +166,10 @@ impl Deck {
 
     /// The layouts available next to the last slide, or in the first slide
     /// master if there are no slides.
-    fn layouts(&mut self) -> Result<Vec<Layout>> {
+    fn layouts(&mut self) -> Result<Rc<Vec<Layout>>> {
+        if let Some(layouts) = &self.layouts {
+            return Ok(layouts.clone());
+        }
         let mut master = None;
         if let Some(link) = self.slide_links()?.last() {
             let last = self.slide_part(link)?;
@@ -132,7 +191,9 @@ impl Deck {
         let ids = list.into_iter().flat_map(|l| l.children()).filter_map(|e| e.attr_ns(R, "id"));
         let mut seen = HashSet::new();
         let parts = ids.filter_map(|id| links.get(&id)).filter(|part| seen.insert(*part));
-        parts.take(MAX_LAYOUTS).map(|part| self.layout(part.clone())).collect()
+        let layouts: Result<Vec<Layout>> =
+            parts.take(MAX_LAYOUTS).map(|part| self.layout(part.clone())).collect();
+        Ok(self.layouts.insert(Rc::new(layouts?)).clone())
     }
 
     fn layout(&mut self, part: String) -> Result<Layout> {
@@ -156,12 +217,20 @@ impl Deck {
             }
         }
         let kind = tree.root().attr("type").unwrap_or_default();
-        Ok(Layout { part, kind, title, body })
+        let name = tree.root().child(P, "cSld").and_then(|e| e.attr("name")).unwrap_or_default();
+        Ok(Layout { part, name, kind, title, body })
     }
 
     /// Appends a slide with an optional title and bullets, in the deck's
-    /// own style. Returns the new slide's part name.
-    pub fn add_text_slide(&mut self, title: Option<&str>, bullets: &[String]) -> Result<String> {
+    /// own style, after the slide with the id `after` or at the end. Returns
+    /// the new slide's part name and id.
+    pub fn add_text_slide(
+        &mut self,
+        title: Option<&str>,
+        bullets: &[String],
+        layout: Option<&str>,
+        after: Option<u32>,
+    ) -> Result<(String, u32)> {
         let layouts = self.layouts()?;
         let wanted = match (title.is_some(), bullets.is_empty()) {
             (_, false) => "obj",
@@ -171,12 +240,22 @@ impl Deck {
         let fits = |l: &&Layout| {
             (title.is_none() || l.title.is_some()) && (bullets.is_empty() || l.body.is_some())
         };
-        let layout = layouts
-            .iter()
-            .find(|l| l.kind == wanted && fits(l))
-            .or_else(|| layouts.iter().find(fits))
-            .or_else(|| layouts.first())
-            .ok_or_else(|| invalid("the slide master has no layouts"))?;
+        let layout = match layout {
+            Some(name) => {
+                let same = |l: &&Layout| l.name.to_lowercase() == name.trim().to_lowercase();
+                layouts.iter().find(same).ok_or_else(|| {
+                    let names = layouts.iter().take(30).map(|l| format!("{:?}", shorten(&l.name)));
+                    let names = names.collect::<Vec<_>>().join(", ");
+                    invalid(format!("there is no layout {name:?}; the deck has {names}"))
+                })?
+            }
+            None => layouts
+                .iter()
+                .find(|l| l.kind == wanted && fits(l))
+                .or_else(|| layouts.iter().find(fits))
+                .or_else(|| layouts.first())
+                .ok_or_else(|| invalid("the slide master has no layouts"))?,
+        };
 
         let (width, height) = self.slide_size()?;
         let margin = width / 12;
@@ -206,7 +285,7 @@ impl Deck {
                 ),
             };
         }
-        self.add_slide(&layout.part, &shapes)
+        self.add_slide(&layout.part, &shapes, after)
     }
 
     /// Appends a slide holding only `shapes`.
@@ -218,17 +297,22 @@ impl Deck {
             .find(|l| l.kind == "blank")
             .or_else(|| layouts.first())
             .ok_or_else(|| invalid("the slide master has no layouts"))?;
-        self.add_slide(&layout.part, shapes)
+        Ok(self.add_slide(&layout.part, shapes, None)?.0)
     }
 
-    fn add_slide(&mut self, layout: &str, shapes: &str) -> Result<String> {
+    fn add_slide(
+        &mut self,
+        layout: &str,
+        shapes: &str,
+        after: Option<u32>,
+    ) -> Result<(String, u32)> {
         let part = self.package.unused_name("ppt/slides/slide", ".xml");
         let content_type = format!("{TYPE}.presentationml.slide+xml");
         self.package.add(&part, &content_type, markup::slide(shapes))?;
         self.package.relate(&part, "slideLayout", layout)?;
         let relationship = self.package.relate(&self.part, "slide", &part)?;
 
-        let source = self.package.text(&self.part)?;
+        let source = self.package.text(&self.part.clone())?;
         let tree = Tree::parse(&source)?;
         let root = tree.root();
         let list = root.child(P, "sldIdLst");
@@ -247,24 +331,55 @@ impl Deck {
         let declarations = root.declarations(NAMESPACES);
         let entry = format!(r#"<p:sldId{declarations} id="{id}" r:id="{relationship}"/>"#);
         let mut edits = vec![match list {
-            Some(list) => list.append(entry),
+            Some(list) => match list_entry(list, after) {
+                Some(slide) => slide.insert_after(entry),
+                None => list.append(entry),
+            },
             None => after_masters(root, &["sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst"])?
                 .insert_after(format!("<p:sldIdLst{declarations}>{entry}</p:sldIdLst>")),
         }];
         // A deck divided into sections lists every slide a second time.
-        let section = root.descendants().filter(|e| e.local_name() == "section").last();
-        let list = section.and_then(|s| s.children().find(|e| e.local_name() == "sldIdLst"));
-        if let Some(list) = list {
+        let sections = root.descendants().filter(|e| e.local_name() == "section");
+        let lists = sections.filter_map(|s| s.children().find(|e| e.local_name() == "sldIdLst"));
+        let lists: Vec<Element> = lists.collect();
+        let previous = lists.iter().find_map(|list| list_entry(*list, after));
+        if let Some(list) = lists.last() {
             let declaration = list.declarations(&[("p14", list.namespace())]);
-            edits.push(list.append(format!(r#"<p14:sldId{declaration} id="{id}"/>"#)));
+            let entry = format!(r#"<p14:sldId{declaration} id="{id}"/>"#);
+            edits.push(match previous {
+                Some(slide) => slide.insert_after(entry),
+                None => list.append(entry),
+            });
         }
         let edited = xml::apply(&source, edits)?;
         self.package.set(&self.part, edited);
-        Ok(part)
+        Ok((part, id))
     }
 
-    /// Adds a shape on top of everything else on a slide.
-    pub fn add_shape(&mut self, slide: &str, shape: impl FnOnce(u32) -> String) -> Result<()> {
+    /// Adds an image to the package and shows it on a slide. Returns the
+    /// id of its shape.
+    pub fn add_image(
+        &mut self,
+        slide: &str,
+        data: Vec<u8>,
+        alt: &str,
+        place: (i64, i64),
+        size: Size,
+    ) -> Result<u32> {
+        let info = office_core::image::identify(&data)?;
+        let part = self.package.unused_name("ppt/media/image", &format!(".{}", info.extension));
+        self.package.declare_extension(info.extension, info.content_type)?;
+        self.package.set(&part, data);
+        let relationship = self.package.relate(slide, "image", &part)?;
+        self.add_shape(slide, |id| Ok(markup::picture(id, &relationship, alt, place, size)))
+    }
+
+    /// Adds a shape on top of everything else on a slide. Returns its id.
+    pub fn add_shape(
+        &mut self,
+        slide: &str,
+        shape: impl FnOnce(u32) -> Result<String>,
+    ) -> Result<u32> {
         let source = self.package.text(slide)?;
         let tree = Tree::parse(&source)?;
         let shapes = tree
@@ -272,14 +387,15 @@ impl Deck {
             .child(P, "cSld")
             .and_then(|e| e.child(P, "spTree"))
             .ok_or_else(|| invalid(format!("{slide} has no shape tree")))?;
-        let markup = shapes.adapt(&shape(next_shape_id(shapes)), NAMESPACES)?;
+        let id = next_shape_id(shapes);
+        let markup = shapes.adapt(&shape(id)?, NAMESPACES)?;
         let edit = match shapes.child(P, "extLst") {
             Some(extensions) => extensions.insert_before(markup),
             None => shapes.append(markup),
         };
         let edited = xml::apply(&source, vec![edit])?;
         self.package.set(slide, edited);
-        Ok(())
+        Ok(id)
     }
 
     /// Replaces the text of a slide's notes, creating them if needed.
@@ -311,9 +427,11 @@ impl Deck {
             .and_then(|shape| shape.child(P, "txBody"));
         let Some(body) = body else {
             let paragraphs = markup::paragraphs(text);
-            return self.add_shape(notes, |id| {
-                markup::placeholder(id, "Notes Placeholder", markup::NOTES_BODY_PH, &paragraphs)
-            });
+            let shape = |id| {
+                let ph = markup::NOTES_BODY_PH;
+                Ok(markup::placeholder(id, "Notes Placeholder", ph, &paragraphs))
+            };
+            return self.add_shape(notes, shape).map(drop);
         };
         let paragraphs = body.adapt(&markup::paragraphs(text), &[("a", A)])?;
         let old = body.children().filter(|e| e.is(A, "p"));
@@ -372,6 +490,12 @@ impl Deck {
         self.package.set(&self.part, edited);
         Ok(part)
     }
+}
+
+/// The slide with this id in the deck's list, or in that of a section.
+fn list_entry(list: Element<'_>, id: Option<u32>) -> Option<Element<'_>> {
+    let wanted = id?.to_string();
+    list.children().find(|e| e.attr("id").as_deref() == Some(&wanted))
 }
 
 /// The last of the presentation's children named in `names`.

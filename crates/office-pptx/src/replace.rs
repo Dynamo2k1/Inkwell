@@ -38,6 +38,11 @@ fn read(paragraph: Element<'_>) -> Paragraph<'_> {
     Paragraph { segments, visible }
 }
 
+/// What a reader sees in a paragraph, as a find and replace matches it.
+pub fn visible_text(paragraph: Element) -> String {
+    read(paragraph).visible
+}
+
 /// A line break sits between runs, so the run is closed and reopened around
 /// it, with the same formatting on both sides.
 fn line_break(element: Element) -> String {

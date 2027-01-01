@@ -29,6 +29,9 @@ const MAX_XML_BYTES: usize = 256 << 20;
 /// For all the parts one edit reads. Many parts could each stay within the
 /// limits above and still add up to far too much.
 const MAX_TOTAL_BYTES: u64 = 2 << 30;
+/// For all the XML one edit goes through. Each operation reads what it
+/// changes again, so many of them on a large file take very long.
+const MAX_WORK: u64 = 4 << 30;
 const MAX_PARTS: usize = 100_000;
 const BYTE_ORDER_MARK: &str = "\u{feff}";
 /// Windows itself stops at 260 characters by default.
@@ -47,6 +50,8 @@ pub struct Package {
     /// Original parts read so far, which may total `unpack_limit` bytes.
     unpacked: HashSet<String>,
     unpack_limit: u64,
+    /// How much of [`MAX_WORK`] is left.
+    work_left: u64,
     /// Parts whose text starts with a byte-order mark.
     marked: HashSet<String>,
 }
@@ -85,6 +90,7 @@ impl Package {
             removed: BTreeSet::new(),
             unpacked: HashSet::new(),
             unpack_limit: MAX_TOTAL_BYTES,
+            work_left: MAX_WORK,
             marked: HashSet::new(),
         })
     }
@@ -124,6 +130,11 @@ impl Package {
         if data.len() > MAX_XML_BYTES {
             return Err(OfficeCoreError::Invalid(format!("{name} is too large to edit safely")));
         }
+        self.work_left = self.work_left.checked_sub(data.len() as u64).ok_or_else(|| {
+            OfficeCoreError::Invalid(
+                "this is too much work for one edit of a file this large; split it up".into(),
+            )
+        })?;
         let text = String::from_utf8(data)
             .map_err(|_| OfficeCoreError::Invalid(format!("{name} is not UTF-8")))?;
         let Some(rest) = text.strip_prefix(BYTE_ORDER_MARK) else { return Ok(text) };
@@ -659,6 +670,19 @@ mod tests {
         }
         let error = package.part("b.xml").unwrap_err();
         assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn limits_how_much_xml_is_gone_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", b"<a>12345</a>")]);
+        let mut package = Package::open(&path).unwrap();
+        package.work_left = 30;
+        assert!(package.text("a.xml").is_ok());
+        package.set("a.xml", "<a>1234567890</a>");
+        assert!(package.text("a.xml").is_ok(), "17 bytes and 12 are within the limit");
+        assert!(package.text("a.xml").unwrap_err().to_string().contains("split"));
     }
 
     /// Each edit leaves behind something Office would report as damage.

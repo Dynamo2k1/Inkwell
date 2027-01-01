@@ -146,8 +146,9 @@ fn block_text(block: Element) -> String {
     if block.is(W, "p") {
         return one_line(&visible_text(block));
     }
-    let paragraphs = block.descendants().filter(|e| e.is(W, "p"));
-    paragraphs.map(|p| one_line(&visible_text(p))).collect::<Vec<_>>().join("↵")
+    // Not all descendants: text boxes get their own line.
+    let cells = rows(block).into_iter().flat_map(cells);
+    cells.flat_map(blocks).map(block_text).collect::<Vec<_>>().join("↵")
 }
 
 fn describe_table(name: &str, table: Element) -> String {

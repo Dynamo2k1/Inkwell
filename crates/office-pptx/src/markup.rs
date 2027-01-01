@@ -16,7 +16,7 @@ const EMPTY_GROUP: &str = r#"<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr
 /// PowerPoint's default table style, "Medium Style 2 - Accent 1". It is
 /// built in, and takes its colours from the deck's theme.
 const TABLE_STYLE: &str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
-const ROW_HEIGHT: u64 = 370_840;
+pub const ROW_HEIGHT: u64 = 370_840;
 
 pub type Size = (u64, u64);
 
@@ -61,20 +61,26 @@ pub fn text_box(id: u32, (x, y): Size, (cx, cy): Size, paragraphs: &str) -> Stri
     )
 }
 
-pub fn picture(id: u32, relationship: &str, (x, y): (i64, i64), (cx, cy): Size) -> String {
+pub fn picture(
+    id: u32,
+    relationship: &str,
+    alt: &str,
+    (x, y): (i64, i64),
+    (cx, cy): Size,
+) -> String {
+    let alt = escape(alt);
     format!(
-        r#"<p:pic><p:nvPicPr><p:cNvPr id="{id}" name="Picture {id}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{relationship}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
+        r#"<p:pic><p:nvPicPr><p:cNvPr id="{id}" name="Picture {id}" descr="{alt}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{relationship}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
     )
 }
 
-/// A table across the slide, inside a margin of a twelfth of its width.
-pub fn table(rows: &[Vec<String>], (width, height): Size) -> Result<String> {
+/// A table with its top left corner at `(x, y)`.
+pub fn table(id: u32, rows: &[Vec<String>], (x, y): Size, width: u64) -> Result<String> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     if columns == 0 {
         return Err(OfficeCoreError::Invalid("the table has no cells".into()));
     }
-    let margin = width / 12;
-    let column_width = (width - 2 * margin) / columns as u64;
+    let column_width = width / columns as u64;
     let grid = format!(r#"<a:gridCol w="{column_width}"/>"#).repeat(columns);
     let mut body = String::new();
     for row in rows {
@@ -88,8 +94,7 @@ pub fn table(rows: &[Vec<String>], (width, height): Size) -> Result<String> {
         body += "</a:tr>";
     }
     Ok(format!(
-        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table 1"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{margin}" y="{}"/><a:ext cx="{}" cy="{}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{TABLE_STYLE}</a:tableStyleId></a:tblPr><a:tblGrid>{grid}</a:tblGrid>{body}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
-        height / 8,
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{id}" name="Table {id}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{}" cy="{}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{TABLE_STYLE}</a:tableStyleId></a:tblPr><a:tblGrid>{grid}</a:tblGrid>{body}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
         column_width * columns as u64,
         ROW_HEIGHT * rows.len() as u64,
     ))

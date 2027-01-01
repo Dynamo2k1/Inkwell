@@ -261,3 +261,17 @@ fn text_cannot_imitate_other_entries() {
     assert!(content.contains("[0000000A] a↵[0000000B] b↵c\n"), "{content}");
     assert!(content.contains(r"  row 1 | Name \| 7 | "), "{content}");
 }
+
+#[test]
+fn text_in_nested_text_boxes_is_shown_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let boxed = |inside: &str| {
+        let inside = TABLE.replace("<w:p/>", inside);
+        format!("<w:p><w:r><w:pict><w:txbxContent>{inside}</w:txbxContent></w:pict></w:r></w:p>")
+    };
+    let innermost = "<w:p><w:r><w:t>deep</w:t></w:r></w:p>";
+    let path = document(dir.path(), &boxed(&boxed(&boxed(innermost))));
+    let content = view(&path, &ViewOptions::default()).unwrap().page.content;
+    assert_eq!(content.matches("deep").count(), 1, "{content}");
+    assert_eq!(content.matches("Name").count(), 3, "{content}");
+}

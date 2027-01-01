@@ -5,13 +5,16 @@
 //! the deck's own layouts, and other slides are never rewritten.
 
 mod deck;
+mod edit;
 mod markup;
 mod replace;
+mod view;
 
 use deck::Deck;
-use office_core::error::{OfficeCoreError, Result};
+pub use edit::{Operation, edit};
+pub use view::{View, ViewOptions, view};
+use office_core::error::Result;
 use office_core::opc::{CreateSession, ReadHandle};
-use office_core::text::Budget;
 pub use office_core::text::ReplaceReport;
 use office_oxide::ir::DocumentIR;
 use office_oxide::pptx::write::PptxWriter;
@@ -65,7 +68,7 @@ fn apply_slide_spec(writer: &mut PptxWriter, spec: SlideSpec) {
 /// The slide uses the deck's own layout, so it matches the slides around it.
 pub fn add_slide(source: impl AsRef<Path>, dest: impl AsRef<Path>, spec: SlideSpec) -> Result<()> {
     let mut deck = Deck::open(source)?;
-    let slide = deck.add_text_slide(spec.title.as_deref(), &spec.bullets)?;
+    let (slide, _) = deck.add_text_slide(spec.title.as_deref(), &spec.bullets, None, None)?;
     if let Some(notes) = &spec.notes {
         deck.set_notes(&slide, notes)?;
     }
@@ -80,7 +83,9 @@ pub fn insert_table(
     rows: Vec<Vec<String>>,
 ) -> Result<()> {
     let mut deck = Deck::open(source)?;
-    let table = markup::table(&rows, deck.slide_size()?)?;
+    let (width, height) = deck.slide_size()?;
+    let margin = width / 12;
+    let table = markup::table(2, &rows, (margin, height / 8), width - 2 * margin)?;
     deck.add_blank_slide(&table)?;
     deck.package.save_new(dest)
 }
@@ -99,14 +104,10 @@ pub fn insert_image(
     cx: u64,
     cy: u64,
 ) -> Result<()> {
-    let info = office_core::image::inspect(&image_bytes, &format)?;
+    office_core::image::inspect(&image_bytes, &format)?;
     let mut deck = Deck::open(source)?;
-    let part = deck.package.unused_name("ppt/media/image", &format!(".{}", info.extension));
-    deck.package.declare_extension(info.extension, info.content_type)?;
-    deck.package.set(&part, image_bytes);
     let slide = deck.add_blank_slide("")?;
-    let relationship = deck.package.relate(&slide, "image", &part)?;
-    deck.add_shape(&slide, |id| markup::picture(id, &relationship, (x, y), (cx, cy)))?;
+    deck.add_image(&slide, image_bytes, "", (x, y), (cx, cy))?;
     deck.package.save_new(dest)
 }
 
@@ -131,24 +132,8 @@ pub fn set_notes(
 ///
 /// Text in charts, SmartArt, layouts and masters is not searched.
 pub fn replace_text(path: impl AsRef<Path>, find: &str, replace: &str) -> Result<ReplaceReport> {
-    if find.is_empty() {
-        return Err(OfficeCoreError::Invalid("the text to find is empty".into()));
-    }
     let mut deck = Deck::open(path)?;
-    let budget = Budget::default();
-    let mut total = ReplaceReport::default();
-    let mut changed = false;
-    for part in deck.slides_and_notes()? {
-        let (report, edited) = replace::replace(&deck.package.text(&part)?, find, replace, &budget)?;
-        total.replacements += report.replacements;
-        total.skipped += report.skipped;
-        if let Some(edited) = edited {
-            deck.package.set(&part, edited);
-            changed = true;
-        }
-    }
-    if changed {
-        deck.package.save()?;
-    }
-    Ok(total)
+    let report = deck.replace(find, replace)?;
+    deck.package.save()?;
+    Ok(report)
 }

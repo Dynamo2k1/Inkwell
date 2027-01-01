@@ -7,7 +7,7 @@ use crate::places::{Places, Ticket, blocks, cells, is_bound, names, rows};
 use crate::replace::visible_text;
 use office_core::edit::{Change, EditReport, SaveOptions, run};
 use office_core::error::{OfficeCoreError, Result};
-use office_core::image::{self, EMU_PER_INCH};
+use office_core::image;
 use office_core::xml::{self, Element, Tree};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -115,10 +115,6 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
     Err(OfficeCoreError::Invalid(message.into()))
 }
 
-/// Every operation reads the document again, so the work is its size times
-/// their number.
-const MAX_WORK: usize = 1 << 30;
-
 /// Carries out `operations` in order, and saves the result if all succeed.
 pub fn edit(
     path: impl AsRef<Path>,
@@ -128,9 +124,6 @@ pub fn edit(
     let mut document = Document::open(path)?;
     document.package.check_revision(options.expected_revision.as_deref())?;
     let source = document.package.text(&document.part)?;
-    if source.len().saturating_mul(operations.len()) > MAX_WORK {
-        return invalid("these are too many operations for a document of this size; split them up");
-    }
     let mut places = Places::new(names(&blocks(body(&Tree::parse(&source)?)?)));
     let mut tickets: Vec<Option<Ticket>> = Vec::new();
 
@@ -178,14 +171,9 @@ pub fn edit(
                 (change, Some(insert(&mut document, &mut places, &block, after, before)?))
             }
             Operation::InsertImage { path, base64, alt_text, width_inches, after, before } => {
-                let width = match width_inches {
-                    Some(inches) if !(0.01..=100.0).contains(inches) => {
-                        return invalid("width_inches has to be between 0.01 and 100");
-                    }
-                    inches => inches.map(|inches| (inches * EMU_PER_INCH as f64) as u64),
-                };
                 let data = image::load(path.as_deref(), base64.as_deref())?;
-                let block = document.image(data, alt_text.as_deref().unwrap_or_default(), width)?;
+                let alt = alt_text.as_deref().unwrap_or_default();
+                let block = document.image(data, alt, *width_inches)?;
                 (change, Some(insert(&mut document, &mut places, &block, after, before)?))
             }
         };

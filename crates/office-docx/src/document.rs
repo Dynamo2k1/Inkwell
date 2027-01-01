@@ -27,6 +27,8 @@ pub struct Document {
     pub package: Package,
     /// The main document part, normally `word/document.xml`.
     pub part: String,
+    /// For all the replacements of an edit together.
+    budget: Budget,
 }
 
 pub fn body<'t>(tree: &'t Tree<'t>) -> Result<Element<'t>> {
@@ -45,7 +47,7 @@ impl Document {
         let part = package.main_part()?;
         let source = package.text(&part)?;
         body(&Tree::parse(&source)?)?;
-        Ok(Self { package, part })
+        Ok(Self { package, part, budget: Budget::default() })
     }
 
     /// Adds one block: next to the one at `position`, on the given side, or
@@ -182,10 +184,9 @@ impl Document {
         if find.is_empty() {
             return Err(OfficeCoreError::Invalid("the text to find is empty".into()));
         }
-        let budget = Budget::default();
         let mut total = ReplaceReport::default();
         for part in self.stories(&["header", "footer", "footnotes", "endnotes"])? {
-            let (report, edited) = replace::replace(&self.package.text(&part)?, find, with, &budget)?;
+            let (report, edited) = replace::replace(&self.package.text(&part)?, find, with, &self.budget)?;
             total.replacements += report.replacements;
             total.skipped += report.skipped;
             if let Some(edited) = edited {
@@ -202,13 +203,12 @@ impl Document {
     }
 
     /// Adds an image to the package. Returns markup for a paragraph that
-    /// shows it, at `width` (in EMU) or its natural size, but no wider than
-    /// the text.
-    pub fn image(&mut self, data: Vec<u8>, alt: &str, width: Option<u64>) -> Result<String> {
+    /// shows it, at `width` (in inches) or its natural size, but no wider
+    /// than the text.
+    pub fn image(&mut self, data: Vec<u8>, alt: &str, width: Option<f64>) -> Result<String> {
         let mut info = office_core::image::identify(&data)?;
-        if let Some(width) = width {
-            info.height = (u128::from(info.height) * u128::from(width) / u128::from(info.width)) as u64;
-            info.width = width;
+        if let Some(inches) = width {
+            info = info.at_width(inches)?;
         }
         let size = info.fit_width(self.text_width()? * markup::EMU_PER_TWIP);
         let id = self.next_drawing_id()?;

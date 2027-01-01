@@ -20,12 +20,36 @@ pub struct ImageInfo {
 
 impl ImageInfo {
     /// The size scaled down, if needed, to fit `max_width`.
+    /// The same image at this width, in proportion.
+    pub fn at_width(self, inches: f64) -> Result<Self> {
+        let width = emu(inches, 0.01, "width_inches")?;
+        let height = u128::from(self.height) * u128::from(width) / u128::from(self.width.max(1));
+        if height > u128::from(MAX_INCHES as u64 * EMU_PER_INCH) {
+            return Err(OfficeCoreError::Invalid(format!(
+                "at {inches} inches wide the image would be over {MAX_INCHES} inches high"
+            )));
+        }
+        Ok(Self { width, height: (height as u64).max(1), ..self })
+    }
+
     pub fn fit_width(&self, max_width: u64) -> (u64, u64) {
         if self.width <= max_width {
             return (self.width, self.height);
         }
         (max_width, (self.height * max_width / self.width).max(1))
     }
+}
+
+const MAX_INCHES: f64 = 100.0;
+
+/// A length given in inches, from `min` up to [`MAX_INCHES`].
+pub fn emu(inches: f64, min: f64, name: &str) -> Result<u64> {
+    if !(min..=MAX_INCHES).contains(&inches) {
+        return Err(OfficeCoreError::Invalid(format!(
+            "{name} has to be between {min} and {MAX_INCHES}"
+        )));
+    }
+    Ok((inches * EMU_PER_INCH as f64).round() as u64)
 }
 
 /// Largest image to put in a document.
