@@ -15,6 +15,11 @@ pub struct Page {
     pub total: usize,
 }
 
+/// Whether a character could make text look like the start of a new line.
+pub fn breaks_line(c: char) -> bool {
+    (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// Collects one page out of a series of entries, joined with line breaks:
 /// from number `cursor` (from 0) until the page is full. Holds at least one
 /// entry, cut off if it is longer than a page on its own.

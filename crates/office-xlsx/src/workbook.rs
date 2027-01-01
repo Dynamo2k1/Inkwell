@@ -5,10 +5,11 @@ use crate::address::Range;
 use crate::dates::DateStyles;
 use crate::sheet::{self, S, Writes};
 use crate::view::TableInfo;
+use office_core::edit::shorten;
 use office_core::error::{OfficeCoreError, Result};
 use office_core::package::{Package, REL};
 use office_core::xml::{self, Element, Tree};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub struct Workbook {
@@ -20,8 +21,9 @@ pub struct Workbook {
 pub struct Tab {
     pub name: String,
     pub hidden: bool,
-    /// The worksheet part; charts and dialogs on their own tab have none.
-    pub part: Option<String>,
+    /// The relationship to its worksheet; charts and dialogs on their own
+    /// tab have none.
+    pub worksheet: Option<String>,
 }
 
 /// The text of a shared or inline string. Leaves out the pronunciation
@@ -68,10 +70,10 @@ impl Workbook {
         let source = self.package.text(&self.part)?;
         let tree = Tree::parse(&source)?;
         let relationships = self.package.relationships(&self.part)?;
-        let worksheets: HashMap<String, String> = relationships
+        let worksheets: HashSet<String> = relationships
             .into_iter()
             .filter(|r| r.kind == format!("{REL}/worksheet") && !r.external)
-            .map(|r| (r.id, r.target))
+            .map(|r| r.id)
             .collect();
         let sheets = tree.root().child(S, "sheets").into_iter().flat_map(|e| e.children());
         Ok(sheets
@@ -79,7 +81,7 @@ impl Workbook {
             .map(|e| Tab {
                 name: e.attr("name").unwrap_or_default(),
                 hidden: e.attr("state").is_some_and(|state| state != "visible"),
-                part: e.attr_ns(REL, "id").and_then(|id| worksheets.get(&id).cloned()),
+                worksheet: e.attr_ns(REL, "id").filter(|id| worksheets.contains(id)),
             })
             .collect())
     }
@@ -94,7 +96,8 @@ impl Workbook {
             None => (tabs.len() == 1).then_some(0),
         };
         found.ok_or_else(|| {
-            let names: Vec<String> = tabs.iter().take(20).map(|t| format!("{:?}", t.name)).collect();
+            let names = tabs.iter().take(20).map(|t| format!("{:?}", shorten(&t.name)));
+            let names: Vec<String> = names.collect();
             let problem = match name {
                 Some(name) => format!("there is no sheet named {name:?}"),
                 None => "say which sheet".into(),
@@ -107,14 +110,16 @@ impl Workbook {
     pub fn worksheet(&mut self, index: usize) -> Result<String> {
         let tabs = self.tabs()?;
         let Some(tab) = tabs.get(index) else {
-            let names: Vec<&str> = tabs.iter().take(20).map(|t| t.name.as_str()).collect();
+            let names: Vec<String> = tabs.iter().take(20).map(|t| shorten(&t.name)).collect();
             return Err(invalid(format!(
                 "there is no sheet {index}; the workbook has {} (counted from 0): {}",
                 tabs.len(),
                 names.join(", ")
             )));
         };
-        tab.part.clone().ok_or_else(|| {
+        let relationships = self.package.relationships(&self.part)?;
+        let part = relationships.into_iter().find(|r| Some(&r.id) == tab.worksheet.as_ref());
+        part.map(|r| r.target).ok_or_else(|| {
             invalid(format!("{:?} has no cells to read or write; it isn't a worksheet", tab.name))
         })
     }
@@ -188,13 +193,18 @@ impl Workbook {
         Ok(())
     }
 
-    pub fn tables(&mut self, sheet: &str) -> Result<Vec<TableInfo>> {
-        let mut tables = Vec::new();
+    /// The tables of a worksheet part, up to `max`.
+    pub fn tables(&mut self, sheet: &str, max: usize) -> Result<Vec<TableInfo>> {
+        let (mut tables, mut seen) = (Vec::new(), HashSet::new());
         for relationship in self.package.relationships(sheet)? {
-            if relationship.kind == format!("{REL}/table") && !relationship.external {
+            if relationship.kind == format!("{REL}/table")
+                && !relationship.external
+                && tables.len() < max
+                && seen.insert(relationship.target.clone())
+            {
                 let source = self.package.text(&relationship.target)?;
                 let tree = Tree::parse(&source)?;
-                let attribute = |name| tree.root().attr(name).unwrap_or_default();
+                let attribute = |name| shorten(&tree.root().attr(name).unwrap_or_default());
                 tables.push(TableInfo { name: attribute("displayName"), range: attribute("ref") });
             }
         }

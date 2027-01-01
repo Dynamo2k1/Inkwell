@@ -48,6 +48,12 @@ impl Change {
         self
     }
 
+    pub fn shortened(mut self) -> Self {
+        self.before = self.before.map(|text| shorten(&text));
+        self.after = self.after.map(|text| shorten(&text));
+        self
+    }
+
     /// Records the old and new content, shortened if they are long.
     pub fn from_to(mut self, before: &str, after: &str) -> Self {
         self.before = Some(shorten(before));

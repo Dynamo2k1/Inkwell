@@ -7,7 +7,7 @@ use crate::sheet::{S, cells_of, rows_of};
 use crate::workbook::{Workbook, rich_text};
 use office_core::edit::shorten;
 use office_core::error::{OfficeCoreError, Result};
-use office_core::page::{Page, Pager};
+use office_core::page::{Page, Pager, breaks_line};
 use office_core::xml::{Element, Tree};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,8 +50,17 @@ pub struct View {
     pub notes: Vec<String>,
 }
 
-/// Merged ranges to list; some sheets have thousands.
-const MAX_MERGED: usize = 50;
+/// Merged ranges, tables and hidden columns to list; some sheets have
+/// thousands.
+const MAX_LISTED: usize = 50;
+/// Sheets to list.
+const MAX_SHEETS: usize = 500;
+
+/// Everything Excel can show as an error.
+const ERRORS: &[&str] = &[
+    "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!",
+    "#CALC!", "#FIELD!", "#BLOCKED!", "#CONNECT!", "#BUSY!", "#UNKNOWN!", "#EXTERNAL!", "#PYTHON!",
+];
 
 /// What's needed to show cells as text.
 struct Reader<'a> {
@@ -91,6 +100,7 @@ impl Reader<'_> {
         let text = text.replace("_xlfn._xlws.", "").replace("_xlfn.", "");
         let array = element.attr("t").as_deref() == Some("array");
         let text = if array { format!("{{={text}}}") } else { format!("={text}") };
+        let text = if imitates_layout(&text) { in_quotes(&text) } else { text };
         let value = value.unwrap_or_else(|| "not calculated yet".into());
         Some(format!("{text} → {value}"))
     }
@@ -107,13 +117,14 @@ impl Reader<'_> {
             }
             Some("str") => Some(quote(crate::sheet::unescape(&raw))),
             Some("b") => Some(if raw.trim() == "1" { "TRUE" } else { "FALSE" }.into()),
-            Some("e" | "d") => Some(raw),
+            Some("e") if ERRORS.contains(&raw.as_str()) => Some(raw),
+            Some("e" | "d") => Some(quote(raw)),
             _ => {
                 let number: Option<f64> = raw.trim().parse().ok();
                 let date = number
                     .filter(|_| self.dates.is_date(cell.attr("s").as_deref()))
                     .and_then(|number| dates::to_text(number, self.dates.from_1904));
-                Some(date.or(number.map(|n| n.to_string())).unwrap_or(raw))
+                Some(date.or(number.map(|n| n.to_string())).unwrap_or_else(|| quote(raw)))
             }
         }
     }
@@ -123,19 +134,39 @@ fn is_used(cell: Element) -> bool {
     cell.children().any(|e| ["v", "f", "is"].iter().any(|name| e.is(S, name)))
 }
 
+/// Whether text holds what separates cells and rows.
+fn imitates_layout(text: &str) -> bool {
+    text.contains(breaks_line)
+        || [" | ", " → "].iter().any(|separator| text.contains(separator))
+        || text.starts_with(['|', '→'])
+        || text.ends_with(['|', '→'])
+}
+
+/// As a JSON string, so that it has to end where it says it does.
+fn in_quotes(text: &str) -> String {
+    let mut out = String::new();
+    for c in serde_json::Value::from(text).to_string().chars() {
+        if breaks_line(c) {
+            out += &format!("\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Puts text in quotes if it could be taken for something else: a number,
 /// a formula, or the end of the cell.
 fn quote(text: String) -> String {
     let ambiguous = text.is_empty()
         || text.trim() != text
         || text.starts_with(['=', '"', '{', '#'])
-        || text.contains(['\n', '\r', '\t'])
-        || text.contains(" | ")
-        || text.contains(" → ")
+        || text.contains('\t')
+        || imitates_layout(&text)
         || matches!(text.as_str(), "TRUE" | "FALSE")
         || text.parse::<f64>().is_ok()
         || dates::from_text(&text, false).is_some();
-    if ambiguous { serde_json::Value::String(text).to_string() } else { text }
+    if ambiguous { in_quotes(&text) } else { text }
 }
 
 fn worksheet_data<'t>(tree: &'t Tree<'t>) -> Result<Element<'t>> {
@@ -183,8 +214,8 @@ pub fn view(path: impl AsRef<Path>, options: &ViewOptions) -> Result<View> {
         Some(name) => workbook.tab(Some(name))?,
         None => tabs
             .iter()
-            .position(|tab| !tab.hidden && tab.part.is_some())
-            .or_else(|| tabs.iter().position(|tab| tab.part.is_some()))
+            .position(|tab| !tab.hidden && tab.worksheet.is_some())
+            .or_else(|| tabs.iter().position(|tab| tab.worksheet.is_some()))
             .ok_or_else(|| OfficeCoreError::Invalid("the workbook has no worksheets".into()))?,
     };
     let part = workbook.worksheet(index)?;
@@ -224,10 +255,14 @@ pub fn view(path: impl AsRef<Path>, options: &ViewOptions) -> Result<View> {
     }
 
     let merges = root.child(S, "mergeCells").into_iter().flat_map(|e| e.children());
-    let merged: Vec<String> = merges.filter_map(|e| e.attr("ref")).collect();
+    let merged: Vec<String> =
+        merges.filter_map(|e| Some(Range::parse(&e.attr("ref")?)?.to_string())).collect();
     let mut notes = Vec::new();
-    if merged.len() > MAX_MERGED {
-        notes.push(format!("{} merged ranges; only the first {MAX_MERGED} are listed", merged.len()));
+    if merged.len() > MAX_LISTED {
+        notes.push(format!("{} merged ranges; only the first {MAX_LISTED} are listed", merged.len()));
+    }
+    if tabs.len() > MAX_SHEETS {
+        notes.push(format!("{} sheets; only the first {MAX_SHEETS} are listed", tabs.len()));
     }
     if hidden_rows > 0 {
         notes.push(format!("{hidden_rows} of the rows are hidden in Excel"));
@@ -239,7 +274,7 @@ pub fn view(path: impl AsRef<Path>, options: &ViewOptions) -> Result<View> {
             let name = |attribute| Some(column_name(e.attr(attribute)?.parse().ok()?));
             Some(format!("{}:{}", name("min")?, name("max")?))
         })
-        .take(MAX_MERGED)
+        .take(MAX_LISTED)
         .collect();
     if !hidden_columns.is_empty() {
         notes.push(format!("columns hidden in Excel: {}", hidden_columns.join(", ")));
@@ -258,10 +293,10 @@ pub fn view(path: impl AsRef<Path>, options: &ViewOptions) -> Result<View> {
         revision: workbook.package.revision().to_string(),
         sheet: tabs[index].name.clone(),
         used_range: used.map(|range| range.to_string()),
-        tables: workbook.tables(&part)?,
-        merged: merged.into_iter().take(MAX_MERGED).collect(),
+        tables: workbook.tables(&part, MAX_LISTED)?,
+        merged: merged.into_iter().take(MAX_LISTED).collect(),
         page: pager.finish()?,
-        sheets: tabs.into_iter().map(|t| SheetInfo { name: t.name, hidden: t.hidden }).collect(),
+        sheets: tabs.into_iter().take(MAX_SHEETS).map(|t| SheetInfo { name: t.name, hidden: t.hidden }).collect(),
         notes,
     })
 }

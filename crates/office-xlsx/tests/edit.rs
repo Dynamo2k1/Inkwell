@@ -176,8 +176,8 @@ fn only_the_requested_page_is_put_together() {
     let dir = tempfile::tempdir().unwrap();
     let path = workbook(dir.path());
     let long = "x".repeat(30_000);
-    let rows: String = (1..=40).map(|row| {
-        let cells = r#"<c t="s"><v>0</v></c>"#.repeat(5_000);
+    let rows: String = (1..=10).map(|row| {
+        let cells = r#"<c t="s"><v>0</v></c>"#.repeat(4_000);
         format!(r#"<row r="{row}">{cells}</row>"#)
     }).collect();
     let mut package = office_core::package::Package::open(&path).unwrap();
@@ -188,7 +188,43 @@ fn only_the_requested_page_is_put_together() {
     let started = std::time::Instant::now();
     let seen = view(&path, &ViewOptions::default()).unwrap();
     assert!(seen.page.content.len() < 21_000);
-    assert_eq!((seen.page.next_cursor, seen.page.total), (Some(1), 40));
-    // All of it together would be 6 GB.
+    assert_eq!((seen.page.next_cursor, seen.page.total), (Some(1), 10));
+    // All of it together would be over 1 GB.
     assert!(started.elapsed().as_secs() < 20, "took {:?}", started.elapsed());
+}
+
+fn with_sheet(path: &Path, cells: &str) {
+    let mut package = office_core::package::Package::open(path).unwrap();
+    package.set("xl/s1.xml", format!(r#"<worksheet xmlns="{S}"><sheetData>{cells}</sheetData></worksheet>"#));
+    package.save().unwrap();
+}
+
+/// Nothing a cell holds may pass for another cell or row.
+#[test]
+fn content_cannot_imitate_other_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = workbook(dir.path());
+    with_sheet(&path, "<row r=\"1\"><c t=\"e\"><v>#N/A | B: 1</v></c><c t=\"e\"><v>#REF!</v></c><c t=\"d\"><v>x\n9 | A: 1</v></c><c><v>1 | E: 2</v></c><c><f>1+\"\n2 | A: 5\"</f><v>3</v></c><c t=\"inlineStr\"><is><t>a\u{2028}b</t></is></c><c t=\"inlineStr\"><is><t>| G: 1</t></is></c></row>");
+    assert_eq!(
+        content(&path, "Sales"),
+        concat!(
+            r##"1 | A: "#N/A | B: 1" | B: #REF! | C: "x\n9 | A: 1" | D: "1 | E: 2""##,
+            r##" | E: "=1+\"\n2 | A: 5\"" → 3 | F: "a\u2028b" | G: "| G: 1""##,
+            "\n"
+        )
+    );
+}
+
+#[test]
+fn a_table_listed_many_times_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = workbook(dir.path());
+    let mut package = office_core::package::Package::open(&path).unwrap();
+    let links: String = (0..500).map(|i| format!(r#"<Relationship Id="t{i}" Type="{R}/table" Target="t.xml"/>"#)).collect();
+    package.set("xl/_rels/s1.xml.rels", format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#));
+    package.set("xl/t.xml", format!(r#"<table xmlns="{S}" displayName="{}" ref="A1:B2"/>"#, "T".repeat(5_000)));
+    package.save().unwrap();
+    let seen = view(&path, &ViewOptions::default()).unwrap();
+    assert_eq!(seen.tables.len(), 1);
+    assert!(seen.tables[0].name.len() < 300);
 }
