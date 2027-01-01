@@ -5,10 +5,12 @@
 //! original by construction, whether or not this workspace understands it.
 //! The saved file is then re-read and checked before it goes into place.
 
+use crate::edit::{SaveOptions, Saved};
 use crate::error::{OfficeCoreError, Result};
 use crate::opc::StagedFile;
 use crate::structure::faults;
 use crate::xml::{self, Element, Tree};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,7 @@ type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
 
 pub struct Package {
     path: PathBuf,
+    revision: String,
     archive: Archive,
     /// Parts replaced or added since opening.
     changed: BTreeMap<String, Vec<u8>>,
@@ -60,7 +63,9 @@ pub struct Relationship {
 impl Package {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&path)?))?;
+        let data = std::fs::read(&path)?;
+        let revision = revision_of(&data);
+        let mut archive = zip::ZipArchive::new(Cursor::new(data))?;
         if archive.file_names().flatten().any(|name| name.len() > MAX_NAME) {
             return Err(OfficeCoreError::Invalid("the file has a part with an overlong name".into()));
         }
@@ -74,6 +79,7 @@ impl Package {
         }
         Ok(Self {
             path,
+            revision,
             archive,
             changed: BTreeMap::new(),
             removed: BTreeSet::new(),
@@ -289,16 +295,62 @@ impl Package {
         format!("{prefix}{n}{suffix}")
     }
 
-    /// Saves to a new file, failing if `dest` exists.
-    pub fn save_new(self, dest: impl AsRef<Path>) -> Result<()> {
-        let staged = StagedFile::for_new(dest.as_ref())?;
-        self.write_verified(staged.path())?;
-        staged.create_new()
+    /// Identifies the exact contents of the file when it was opened.
+    pub fn revision(&self) -> &str {
+        &self.revision
     }
 
-    /// Saves over the file this was opened from, which is only replaced
-    /// once the result passes, and only if nobody else has changed it.
-    pub fn save(mut self) -> Result<()> {
+    /// Fails if the file isn't the one the caller last saw.
+    pub fn check_revision(&self, expected: Option<&str>) -> Result<()> {
+        match expected {
+            Some(expected) if expected != self.revision => Err(OfficeCoreError::Invalid(format!(
+                "the file has changed since revision {expected} (it is now {}); read it again \
+                 before editing",
+                self.revision
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Saves to a new file, failing if `dest` exists.
+    pub fn save_new(self, dest: impl AsRef<Path>) -> Result<()> {
+        let output = Some(dest.as_ref().to_path_buf());
+        self.finish(&SaveOptions { output, ..Default::default() }).map(drop)
+    }
+
+    /// Saves over the file this was opened from.
+    pub fn save(self) -> Result<()> {
+        self.finish(&SaveOptions::default()).map(drop)
+    }
+
+    /// Checks the result and puts it where `options` say. A file is only
+    /// ever replaced once the result passes, and only if nobody else has
+    /// changed it in the meantime.
+    pub fn finish(mut self, options: &SaveOptions) -> Result<Saved> {
+        self.forget_unchanged()?;
+        let names = self.changed.keys().chain(&self.removed).cloned();
+        let parts_changed: Vec<String> = names.collect::<BTreeSet<_>>().into_iter().collect();
+        let revision = self.revision.clone();
+
+        if options.dry_run {
+            if let Some(output) = &options.output {
+                StagedFile::refuse_existing(output)?;
+            }
+            // Not next to the original: a dry run may be all that is allowed.
+            let scratch = tempfile::NamedTempFile::new()?;
+            self.write_verified(scratch.path())?;
+            return Ok(Saved { revision, parts_changed });
+        }
+        if let Some(output) = &options.output {
+            let staged = StagedFile::for_new(output)?;
+            self.write_verified(staged.path())?;
+            let revision = revision_of(&std::fs::read(staged.path())?);
+            staged.create_new()?;
+            return Ok(Saved { revision, parts_changed });
+        }
+        if parts_changed.is_empty() {
+            return Ok(Saved { revision, parts_changed });
+        }
         let path = std::mem::take(&mut self.path);
         let staged = StagedFile::new(&path)?;
         let archive = self.write_verified(staged.path())?;
@@ -309,7 +361,28 @@ impl Package {
                 path.display()
             )));
         }
-        staged.replace()
+        let revision = revision_of(&std::fs::read(staged.path())?);
+        staged.replace()?;
+        Ok(Saved { revision, parts_changed })
+    }
+
+    /// Drops parts from the list of changes that ended up as they were.
+    fn forget_unchanged(&mut self) -> Result<()> {
+        let mut changed = std::mem::take(&mut self.changed);
+        let mut same = Vec::new();
+        for (name, data) in &changed {
+            if self.removed.contains(name) || self.archive.index_for_name(name).is_none() {
+                continue;
+            }
+            if self.part(name)? == *data {
+                same.push(name.clone());
+            }
+        }
+        for name in same {
+            changed.remove(&name);
+        }
+        self.changed = changed;
+        Ok(())
     }
 
     fn write_verified(mut self, path: &Path) -> Result<Archive> {
@@ -396,6 +469,10 @@ impl Package {
         }
         Ok(())
     }
+}
+
+fn revision_of(data: &[u8]) -> String {
+    sha2::Sha256::digest(data).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn folder(part: &str) -> &str {
@@ -666,5 +743,76 @@ mod tests {
         let mut saved = Package::open(&path).unwrap();
         assert_eq!(saved.part("a.xml").unwrap(), "\u{feff}<a>2</a>".as_bytes());
         assert_eq!(saved.part("b.xml").unwrap(), b"<b>2</b>");
+    }
+
+    fn edited(path: &Path) -> Package {
+        let mut package = Package::open(path).unwrap();
+        package.set("a.xml", "<b/>");
+        package
+    }
+
+    #[test]
+    fn a_dry_run_reports_and_checks_but_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", b"<a/>"), ("b.xml", b"<b/>")]);
+        let original = std::fs::read(&path).unwrap();
+        let revision = Package::open(&path).unwrap().revision().to_string();
+        let output = dir.path().join("new");
+
+        for output in [None, Some(output.clone())] {
+            let options = SaveOptions { output, dry_run: true, ..Default::default() };
+            let saved = edited(&path).finish(&options).unwrap();
+            assert_eq!(saved, Saved { revision: revision.clone(), parts_changed: vec!["a.xml".into()] });
+        }
+        let mut broken = edited(&path);
+        broken.set("a.xml", "<b>");
+        let options = SaveOptions { dry_run: true, ..Default::default() };
+        assert!(broken.finish(&options).is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_dry_run_fails_where_saving_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", b"<a/>")]);
+        let options = SaveOptions { output: Some(path.clone()), dry_run: true, ..Default::default() };
+        assert!(edited(&path).finish(&options).is_err(), "the output exists");
+    }
+
+    #[test]
+    fn revisions_follow_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", b"<a/>")]);
+        let package = Package::open(&path).unwrap();
+        let first = package.revision().to_string();
+        assert!(package.check_revision(None).is_ok());
+        assert!(package.check_revision(Some(&first)).is_ok());
+
+        let saved = edited(&path).finish(&SaveOptions::default()).unwrap();
+        assert_ne!(saved.revision, first);
+        let package = Package::open(&path).unwrap();
+        assert_eq!(package.revision(), saved.revision);
+        let error = package.check_revision(Some(&first)).unwrap_err().to_string();
+        assert!(error.contains(package.revision()), "{error}");
+    }
+
+    #[test]
+    fn saving_without_a_change_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_zip(&path, &[("a.xml", b"<a/>")]);
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        let before = modified(&path);
+        let mut package = Package::open(&path).unwrap();
+        // Setting a part to what it already holds is not a change.
+        package.set("a.xml", "<a/>");
+        let saved = package.finish(&SaveOptions::default()).unwrap();
+        assert_eq!(saved.parts_changed, Vec::<String>::new());
+        assert_eq!(modified(&path), before);
     }
 }

@@ -1,8 +1,10 @@
 pub mod diff;
+pub mod edit;
 pub mod error;
 pub mod image;
 pub mod opc;
 pub mod package;
+pub mod page;
 mod structure;
 pub mod text;
 pub mod xml;

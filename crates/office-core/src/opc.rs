@@ -111,7 +111,12 @@ pub(crate) struct StagedFile {
 impl StagedFile {
     /// Like [`Self::new`], but fails straight away if `dest` exists.
     pub(crate) fn for_new(dest: &Path) -> Result<Self> {
-        if dest.exists() { Err(already_exists(dest)) } else { Self::new(dest) }
+        Self::refuse_existing(dest)?;
+        Self::new(dest)
+    }
+
+    pub(crate) fn refuse_existing(dest: &Path) -> Result<()> {
+        if dest.exists() { Err(already_exists(dest)) } else { Ok(()) }
     }
 
     pub(crate) fn new(dest: &Path) -> Result<Self> {
