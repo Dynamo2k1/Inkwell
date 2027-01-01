@@ -327,6 +327,7 @@ impl Package {
     /// ever replaced once the result passes, and only if nobody else has
     /// changed it in the meantime.
     pub fn finish(mut self, options: &SaveOptions) -> Result<Saved> {
+        self.check_revision(options.expected_revision.as_deref())?;
         self.forget_unchanged()?;
         let names = self.changed.keys().chain(&self.removed).cloned();
         let parts_changed: Vec<String> = names.collect::<BTreeSet<_>>().into_iter().collect();
@@ -799,6 +800,15 @@ mod tests {
         assert_eq!(package.revision(), saved.revision);
         let error = package.check_revision(Some(&first)).unwrap_err().to_string();
         assert!(error.contains(package.revision()), "{error}");
+
+        let before = std::fs::read(&path).unwrap();
+        let output = dir.path().join("new");
+        for (output, dry_run) in [(None, false), (None, true), (Some(output.clone()), false)] {
+            let options = SaveOptions { output, dry_run, expected_revision: Some(first.clone()) };
+            assert!(edited(&path).finish(&options).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!output.exists());
     }
 
     #[test]

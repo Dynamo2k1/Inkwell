@@ -6,11 +6,16 @@
 //! creating a workbook, not in an existing one.
 
 mod address;
+mod dates;
+mod edit;
 mod formula;
 mod sheet;
+mod view;
 mod workbook;
 
 use address::Cell;
+pub use edit::{CellEdit, Operation, Value, edit};
+pub use view::{SheetInfo, TableInfo, View, ViewOptions, view};
 use office_core::error::{OfficeCoreError, Result};
 use office_core::opc::{CreateSession, ReadHandle};
 use office_oxide::ir::DocumentIR;
@@ -170,19 +175,25 @@ pub fn write_cells(
     }
     let cells_written = sheets.values().map(BTreeMap::len).sum();
     let mut workbook = Workbook::open(path)?;
-    let mut removed_formula = false;
-    for (index, writes) in sheets {
-        removed_formula |= workbook.write(index, &writes)?;
-    }
-    if removed_formula {
-        workbook.drop_calculation_chain()?;
-    }
-    let formulas_need_recalculation = workbook.has_formulas()?;
-    if formulas_need_recalculation {
-        workbook.recalculate_on_open()?;
-    }
+    let formulas_need_recalculation = apply(&mut workbook, sheets)?;
     workbook.package.save()?;
     Ok(WriteReport { cells_written, formulas_need_recalculation })
+}
+
+/// Writes cells, by sheet. Returns whether formulas have to be recalculated.
+fn apply(workbook: &mut Workbook, sheets: BTreeMap<usize, Writes>) -> Result<bool> {
+    let mut formulas_changed = false;
+    for (index, writes) in sheets {
+        formulas_changed |= workbook.write(index, &writes)?;
+    }
+    if formulas_changed {
+        workbook.drop_calculation_chain()?;
+    }
+    let recalculate = workbook.has_formulas()?;
+    if recalculate {
+        workbook.recalculate_on_open()?;
+    }
+    Ok(recalculate)
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +202,8 @@ pub enum CellWriteValue {
     Text(String),
     Number(f64),
     Boolean(bool),
+    /// In the form files hold; see `formula::prepare`.
+    Formula(String),
 }
 
 /// Validates `path` is an `.xlsx` before any read-side tool trusts it is

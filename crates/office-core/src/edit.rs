@@ -58,7 +58,8 @@ impl Change {
 
 const PREVIEW: usize = 200;
 
-fn shorten(text: &str) -> String {
+/// `text`, cut off if it is too long for a summary.
+pub fn shorten(text: &str) -> String {
     match text.char_indices().nth(PREVIEW) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),

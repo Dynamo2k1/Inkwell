@@ -1,5 +1,5 @@
-//! Moving a formula to another cell the way Excel does when it is filled
-//! down or across: relative references move along, everything else stays.
+//! Formulas: getting new ones into the form Excel stores, and moving them
+//! to another cell the way Excel does when it fills down or across.
 
 use crate::address::{MAX_COLUMN, MAX_ROW, column_name, column_number};
 
@@ -82,6 +82,142 @@ fn bracketed(text: &str) -> usize {
     text.len()
 }
 
+/// Functions added since Excel 2007. Files store them with a prefix, and
+/// Excel shows `#NAME?` without it. The list is from `rust_xlsxwriter`.
+const PREFIXED: &[&str] = &[
+    "ACOT", "ACOTH", "AGGREGATE", "ARABIC", "ARRAYTOTEXT", "BASE", "BETA.DIST", "BETA.INV",
+    "BINOM.DIST", "BINOM.DIST.RANGE", "BINOM.INV", "BITAND", "BITLSHIFT", "BITOR",
+    "BITRSHIFT", "BITXOR", "CEILING.MATH", "CEILING.PRECISE", "CHISQ.DIST", "CHISQ.DIST.RT",
+    "CHISQ.INV", "CHISQ.INV.RT", "CHISQ.TEST", "COMBINA", "CONCAT", "CONFIDENCE.NORM",
+    "CONFIDENCE.T", "COT", "COTH", "COVARIANCE.P", "COVARIANCE.S", "CSC", "CSCH", "DAYS",
+    "DECIMAL", "DETECTLANGUAGE", "ENCODEURL", "ERF.PRECISE", "ERFC.PRECISE", "EXPON.DIST",
+    "F.DIST", "F.DIST.RT", "F.INV", "F.INV.RT", "F.TEST", "FIELDVALUE", "FILTERXML",
+    "FLOOR.MATH", "FLOOR.PRECISE", "FORECAST.ETS", "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY", "FORECAST.ETS.STAT", "FORECAST.LINEAR", "FORMULATEXT",
+    "GAMMA", "GAMMA.DIST", "GAMMA.INV", "GAMMALN.PRECISE", "GAUSS", "HYPGEOM.DIST", "IFNA",
+    "IFS", "IMAGE", "IMCOSH", "IMCOT", "IMCSC", "IMCSCH", "IMSEC", "IMSECH", "IMSINH",
+    "IMTAN", "ISFORMULA", "ISOWEEKNUM", "LOGNORM.DIST", "LOGNORM.INV", "MAXIFS", "MINIFS",
+    "MODE.MULT", "MODE.SNGL", "MUNIT", "NEGBINOM.DIST", "NORM.DIST", "NORM.INV",
+    "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE", "PDURATION", "PERCENTILE.EXC",
+    "PERCENTILE.INC", "PERCENTOF", "PERCENTRANK.EXC", "PERCENTRANK.INC", "PERMUTATIONA",
+    "PHI", "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC", "RANK.AVG", "RANK.EQ",
+    "REGEXEXTRACT", "REGEXREPLACE", "REGEXTEST", "RRI", "SEC", "SECH", "SHEET", "SHEETS",
+    "SKEW.P", "STDEV.P", "STDEV.S", "SWITCH", "T.DIST", "T.DIST.2T", "T.DIST.RT", "T.INV",
+    "T.INV.2T", "T.TEST", "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TRANSLATE", "UNICHAR",
+    "UNICODE", "VALUETOTEXT", "VAR.P", "VAR.S", "WEBSERVICE", "WEIBULL.DIST", "XLOOKUP",
+    "XMATCH", "XOR", "Z.TEST",
+];
+
+/// Functions that return or work through whole arrays. In a file they need
+/// extra metadata; without it Excel quietly uses a single cell of each
+/// range, which gives wrong results.
+const ARRAY_FUNCTIONS: &[&str] = &[
+    "ANCHORARRAY", "BYCOL", "BYROW", "CHOOSECOLS", "CHOOSEROWS", "DROP", "EXPAND", "FILTER",
+    "GROUPBY", "HSTACK", "IMPORTCSV", "IMPORTTEXT", "LAMBDA", "LET", "MAKEARRAY", "MAP",
+    "PIVOTBY", "PY", "RANDARRAY", "REDUCE", "SCAN", "SEQUENCE", "SINGLE", "SORT", "SORTBY",
+    "STOCKHISTORY", "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRIMRANGE", "UNIQUE", "VSTACK",
+    "WRAPCOLS", "WRAPROWS",
+];
+
+const MAX_FORMULA: usize = 8_192;
+
+/// Turns a formula as people write it into the form files hold: no leading
+/// `=`, and prefixes on newer functions. Fails on mistakes that would make
+/// Excel report the file as damaged.
+pub fn prepare(formula: &str, sheet_exists: impl Fn(&str) -> bool) -> Result<String, String> {
+    let formula = formula.trim();
+    let formula = formula.strip_prefix('=').unwrap_or(formula).trim_start();
+    if formula.is_empty() {
+        return Err("the formula is empty".into());
+    }
+    if formula.encode_utf16().count() > MAX_FORMULA {
+        return Err(format!("the formula is longer than Excel's limit of {MAX_FORMULA} characters"));
+    }
+    let mut out = String::with_capacity(formula.len() + 16);
+    let (mut open, mut rest) = (Vec::new(), formula);
+    while let Some(first) = rest.chars().next() {
+        let length = match first {
+            '"' | '\'' | '[' => {
+                let length = if first == '[' { bracketed(rest) } else { quoted(rest, first) };
+                let item = &rest[..length];
+                let closing = if first == '[' { ']' } else { first };
+                if length < 2 || !item.ends_with(closing) {
+                    return Err(format!("the formula has a {first} that is never closed"));
+                }
+                if first == '\'' && rest[length..].starts_with('!') {
+                    check_sheet(&item[1..length - 1].replace("''", "'"), &sheet_exists)?;
+                }
+                length
+            }
+            '(' | '{' => {
+                open.push(first);
+                1
+            }
+            ')' | '}' => {
+                let expected = if first == ')' { '(' } else { '{' };
+                if open.pop() != Some(expected) {
+                    return Err(format!("the formula has a {first} without a matching {expected}"));
+                }
+                1
+            }
+            '#' => match error_value(rest) {
+                1 => return Err("references to a spilled range (A1#) can't be written yet".into()),
+                length => length,
+            },
+            ';' if open.last() != Some(&'{') => {
+                return Err("separate the arguments with commas, not semicolons".into());
+            }
+            c if is_word(c) => {
+                let length = word(rest);
+                let (name, after) = rest.split_at(length);
+                // After a bracket, it is a sheet of another workbook.
+                if after.starts_with('!') && !out.ends_with(']') {
+                    check_sheet(name, &sheet_exists)?;
+                } else if after.starts_with('(') {
+                    let upper = name.to_ascii_uppercase();
+                    let bare = upper.trim_start_matches("_XLFN.").trim_start_matches("_XLWS.");
+                    if ARRAY_FUNCTIONS.contains(&bare) {
+                        return Err(format!(
+                            "{bare} can't be written yet, because Excel would need extra \
+                             information in the file to calculate it correctly"
+                        ));
+                    }
+                    if PREFIXED.contains(&upper.as_str()) {
+                        out += "_xlfn.";
+                    }
+                    // Keeps the lower case of the prefixes themselves.
+                    out += if name.starts_with("_xl") { name } else { &upper };
+                    rest = after;
+                    continue;
+                }
+                length
+            }
+            c => c.len_utf8(),
+        };
+        out += &rest[..length];
+        rest = &rest[length..];
+    }
+    match open.last() {
+        Some(bracket) => Err(format!("the formula has a {bracket} that is never closed")),
+        None => Ok(out),
+    }
+}
+
+fn check_sheet(name: &str, exists: impl Fn(&str) -> bool) -> Result<(), String> {
+    // Another workbook, or a range of sheets, is not ours to judge.
+    if name.contains(['[', ']', ':']) || exists(name) {
+        return Ok(());
+    }
+    Err(format!("the formula refers to a sheet named {name:?}, which doesn't exist"))
+}
+
+/// The length of an error value, such as `#REF!`, or 1 for a lone `#`.
+fn error_value(text: &str) -> usize {
+    let name = text[1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '/'));
+    let end = 1 + name.unwrap_or(text.len() - 1);
+    end + usize::from(text[end..].starts_with(['!', '?']) && end > 1)
+}
+
 /// `None` if a reference would end up outside the sheet.
 pub fn shift(formula: &str, rows: i64, columns: i64) -> Option<String> {
     let column = |part: Part| -> Option<String> {
@@ -106,11 +242,7 @@ pub fn shift(formula: &str, rows: i64, columns: i64) -> Option<String> {
             '"' | '\'' => quoted(rest, first),
             '[' => bracketed(rest),
             // An error value, such as #REF!.
-            '#' => {
-                let name = rest[1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '/'));
-                let end = 1 + name.unwrap_or(rest.len() - 1);
-                end + usize::from(rest[end..].starts_with(['!', '?']) && end > 1)
-            }
+            '#' => error_value(rest),
             c if is_word(c) => {
                 let length = word(rest);
                 let after = &rest[length..];
@@ -148,7 +280,40 @@ pub fn shift(formula: &str, rows: i64, columns: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::shift;
+    use super::{prepare, shift};
+
+    #[test]
+    fn prepares_formulas_for_storage() {
+        let sheets = |name: &str| ["Data", "Q1 Ann's"].contains(&name);
+        for (formula, stored) in [
+            ("=sum(A1:A3)", "SUM(A1:A3)"),
+            (" = A1 & \"(;ifs(\" ", "A1 & \"(;ifs(\""),
+            ("IFS(A1>1,XLOOKUP(1,A:A,B:B))", "_xlfn.IFS(A1>1,_xlfn.XLOOKUP(1,A:A,B:B))"),
+            ("_xlfn.STDEV.S(A1:A3)", "_xlfn.STDEV.S(A1:A3)"),
+            ("Data!A1+'Q1 Ann''s'!B2+[1]X!C3", "Data!A1+'Q1 Ann''s'!B2+[1]X!C3"),
+            ("SUM({1,2;3,4})+T[[#All],[a]]", "SUM({1,2;3,4})+T[[#All],[a]]"),
+            ("IF(#REF!,#N/A,{#DIV/0!})", "IF(#REF!,#N/A,{#DIV/0!})"),
+            ("networkdays.intl(A1,B1)", "NETWORKDAYS.INTL(A1,B1)"),
+        ] {
+            assert_eq!(prepare(formula, sheets).as_deref(), Ok(stored), "{formula}");
+        }
+        for (formula, problem) in [
+            ("=", "empty"),
+            ("SUM(A1", "never closed"),
+            ("SUM(A1))", "without a matching"),
+            ("SUM(A1;A2)", "commas"),
+            ("\"abc", "never closed"),
+            ("'", "never closed"),
+            ("Dta!A1", "\"Dta\""),
+            ("'Q2'!A1", "\"Q2\""),
+            ("SUM(FILTER(A:A,B:B>1))", "FILTER"),
+            ("_xlfn._xlws.SORT(A:A)", "SORT"),
+            ("SUM(A1#)", "spilled"),
+        ] {
+            let error = prepare(formula, sheets).unwrap_err();
+            assert!(error.contains(problem), "{formula}: {error}");
+        }
+    }
 
     #[test]
     fn moves_only_relative_references() {

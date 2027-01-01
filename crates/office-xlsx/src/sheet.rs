@@ -2,6 +2,7 @@
 
 use crate::CellWriteValue;
 use crate::address::{Cell, MAX_COLUMN, Range};
+use crate::dates::{self, DateStyles};
 use crate::formula;
 use office_core::error::{OfficeCoreError, Result};
 use office_core::xml::{self, Edit, Element, Tree, escape};
@@ -35,13 +36,13 @@ pub fn check(cell: Cell, value: &CellWriteValue) -> Result<()> {
 }
 
 /// A cell already in the sheet.
-struct Existing<'t> {
-    at: Cell,
-    element: Element<'t>,
+pub struct Existing<'t> {
+    pub at: Cell,
+    pub element: Element<'t>,
 }
 
 /// The number in a row's or cell's optional `r`, or the one after `previous`.
-fn cells_of<'t>(row: Element<'t>, number: u32) -> Result<Vec<Existing<'t>>> {
+pub fn cells_of<'t>(row: Element<'t>, number: u32) -> Result<Vec<Existing<'t>>> {
     let mut previous = 0;
     let mut cells = Vec::new();
     for element in row.children().filter(|e| e.is(S, "c")) {
@@ -59,7 +60,7 @@ fn cells_of<'t>(row: Element<'t>, number: u32) -> Result<Vec<Existing<'t>>> {
     Ok(cells)
 }
 
-fn rows_of<'t>(data: Element<'t>) -> Result<Vec<(u32, Element<'t>)>> {
+pub fn rows_of<'t>(data: Element<'t>) -> Result<Vec<(u32, Element<'t>)>> {
     let mut previous = 0;
     let mut rows = Vec::new();
     for row in data.children().filter(|e| e.is(S, "row")) {
@@ -100,15 +101,16 @@ fn refuse_hidden(root: Element, writes: &Writes) -> Result<()> {
 }
 
 /// Puts new cell markup together for one sheet.
-struct Markup {
+struct Markup<'a> {
+    dates: &'a DateStyles,
     /// The namespace prefix the sheet uses, with its colon.
     prefix: String,
     /// Default styles of columns, as (first, last, style).
     columns: Vec<(u32, u32, String)>,
 }
 
-impl Markup {
-    fn new(root: Element) -> Self {
+impl<'a> Markup<'a> {
+    fn new(root: Element, dates: &'a DateStyles) -> Self {
         let name = root.qualified_name();
         let prefix = name.strip_suffix(root.local_name()).unwrap_or_default().to_string();
         let columns = root.children().filter(|e| e.is(S, "cols")).flat_map(|e| e.children());
@@ -119,13 +121,22 @@ impl Markup {
             })
             .take(MAX_COLUMN as usize)
             .collect();
-        Self { prefix, columns }
+        Self { dates, prefix, columns }
     }
 
     fn cell(&self, at: Cell, style: Option<&str>, value: &CellWriteValue) -> String {
         let p = &self.prefix;
+        // A read shows dates as text, so the same text has to mean a date.
+        let date = match value {
+            CellWriteValue::Text(text) if self.dates.is_date(style) => {
+                dates::from_text(text, self.dates.from_1904).map(CellWriteValue::Number)
+            }
+            _ => None,
+        };
+        let value = date.as_ref().unwrap_or(value);
         let style = style.map_or(String::new(), |s| format!(r#" s="{}""#, escape(s)));
         let (kind, content) = match value {
+            CellWriteValue::Formula(text) => ("", format!("<{p}f>{}</{p}f>", escape(text))),
             CellWriteValue::Empty => return format!(r#"<{p}c r="{at}"{style}/>"#),
             CellWriteValue::Number(n) => ("", format!("<{p}v>{}</{p}v>", number(*n))),
             CellWriteValue::Boolean(b) => (r#" t="b""#, format!("<{p}v>{}</{p}v>", u8::from(*b))),
@@ -170,16 +181,33 @@ fn string(text: &str) -> String {
     escape(&out)
 }
 
+/// The reverse of [`string`], for text that has been read.
+pub fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("_x") {
+        let code = rest.get(at + 2..at + 7).and_then(|code| code.strip_suffix('_'));
+        let character = code
+            .filter(|code| code.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|code| char::from_u32(u32::from_str_radix(code, 16).ok()?));
+        let end = at + if character.is_some() { 7 } else { 2 };
+        out += if character.is_some() { &rest[..at] } else { &rest[..end] };
+        out.extend(character);
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
 /// Sets cells in the worksheet `source`. Everything is checked before the
 /// first change, so an error means nothing was written.
-pub fn write(source: &str, writes: &Writes) -> Result<Written> {
+pub fn write(source: &str, writes: &Writes, dates: &DateStyles) -> Result<Written> {
     let tree = Tree::parse(source)?;
     let root = tree.root();
     let Some(data) = root.child(S, "sheetData").filter(|_| root.is(S, "worksheet")) else {
         return invalid("not a regular worksheet, so its cells can't be edited");
     };
     refuse_hidden(root, writes)?;
-    let markup = Markup::new(root);
+    let markup = Markup::new(root, dates);
     let rows = rows_of(data)?;
     let mut edits: Vec<Edit> = Vec::new();
 
@@ -351,6 +379,10 @@ mod tests {
     #[test]
     fn text_that_looks_escaped_is_kept_literally() {
         assert_eq!(string("_x0041_ _x00_ é_x0041"), "_x005F_x0041_ _x00_ é_x0041");
+        for text in ["_x0041_ _x00_ é_x0041", "_x_x000D_", "plain", "__x005F_x"] {
+            assert_eq!(unescape(&string(text)), text);
+        }
+        assert_eq!(unescape("a_x000D_b"), "a\rb");
     }
 
     #[test]
@@ -365,7 +397,7 @@ mod tests {
     fn keeps_the_prefix_the_sheet_uses() {
         let source = format!(r#"<x:worksheet xmlns:x="{S}"><x:sheetData/></x:worksheet>"#);
         let writes = Writes::from([(Cell { row: 1, column: 1 }, CellWriteValue::Number(1.0))]);
-        let written = write(&source, &writes).unwrap().source;
+        let written = write(&source, &writes, &DateStyles::default()).unwrap().source;
         let expected = r#"<x:sheetData><x:row r="1"><x:c r="A1"><x:v>1</x:v></x:c></x:row></x:sheetData>"#;
         assert!(written.contains(expected), "{written}");
     }

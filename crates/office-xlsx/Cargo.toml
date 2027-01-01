@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 office-core.workspace = true
 office_oxide.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

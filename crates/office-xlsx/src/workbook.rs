@@ -1,16 +1,41 @@
 //! An open `.xlsx` package and the parts of it that depend on cells.
 
+use crate::CellWriteValue;
 use crate::address::Range;
+use crate::dates::DateStyles;
 use crate::sheet::{self, S, Writes};
+use crate::view::TableInfo;
 use office_core::error::{OfficeCoreError, Result};
 use office_core::package::{Package, REL};
 use office_core::xml::{self, Element, Tree};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub struct Workbook {
     pub package: Package,
     /// The workbook part, normally `xl/workbook.xml`.
     part: String,
+}
+
+pub struct Tab {
+    pub name: String,
+    pub hidden: bool,
+    /// The worksheet part; charts and dialogs on their own tab have none.
+    pub part: Option<String>,
+}
+
+/// The text of a shared or inline string. Leaves out the pronunciation
+/// guides (`rPh`) that Japanese text can have.
+pub fn rich_text(element: Element) -> String {
+    let mut text = String::new();
+    for child in element.children() {
+        if child.is(S, "t") {
+            text += &child.text();
+        } else if child.is(S, "r") {
+            text.extend(child.child(S, "t").map(|t| t.text()));
+        }
+    }
+    sheet::unescape(&text)
 }
 
 /// What may come before `calcPr`; Excel insists on the order.
@@ -38,43 +63,102 @@ impl Workbook {
         Ok(Self { package, part })
     }
 
-    /// The worksheet part at `index`, counting every tab from 0.
-    fn worksheet(&mut self, index: usize) -> Result<String> {
+    /// Every tab, in order.
+    pub fn tabs(&mut self) -> Result<Vec<Tab>> {
         let source = self.package.text(&self.part)?;
         let tree = Tree::parse(&source)?;
-        let sheets: Vec<Element> = tree
-            .root()
-            .child(S, "sheets")
-            .map(|e| e.children().filter(|e| e.is(S, "sheet")).collect())
-            .unwrap_or_default();
-        let Some(sheet) = sheets.get(index) else {
-            let names: Vec<String> =
-                sheets.iter().take(20).map(|e| e.attr("name").unwrap_or_default()).collect();
+        let relationships = self.package.relationships(&self.part)?;
+        let worksheets: HashMap<String, String> = relationships
+            .into_iter()
+            .filter(|r| r.kind == format!("{REL}/worksheet") && !r.external)
+            .map(|r| (r.id, r.target))
+            .collect();
+        let sheets = tree.root().child(S, "sheets").into_iter().flat_map(|e| e.children());
+        Ok(sheets
+            .filter(|e| e.is(S, "sheet"))
+            .map(|e| Tab {
+                name: e.attr("name").unwrap_or_default(),
+                hidden: e.attr("state").is_some_and(|state| state != "visible"),
+                part: e.attr_ns(REL, "id").and_then(|id| worksheets.get(&id).cloned()),
+            })
+            .collect())
+    }
+
+    /// The position of the tab called `name`. It may only be left out if
+    /// there is just one.
+    pub fn tab(&mut self, name: Option<&str>) -> Result<usize> {
+        let tabs = self.tabs()?;
+        let found = match name {
+            // Excel doesn't tell sheet names apart by case either.
+            Some(name) => tabs.iter().position(|t| t.name.to_lowercase() == name.to_lowercase()),
+            None => (tabs.len() == 1).then_some(0),
+        };
+        found.ok_or_else(|| {
+            let names: Vec<String> = tabs.iter().take(20).map(|t| format!("{:?}", t.name)).collect();
+            let problem = match name {
+                Some(name) => format!("there is no sheet named {name:?}"),
+                None => "say which sheet".into(),
+            };
+            invalid(format!("{problem}; the workbook has {}", names.join(", ")))
+        })
+    }
+
+    /// The worksheet part at `index`, counting every tab from 0.
+    pub fn worksheet(&mut self, index: usize) -> Result<String> {
+        let tabs = self.tabs()?;
+        let Some(tab) = tabs.get(index) else {
+            let names: Vec<&str> = tabs.iter().take(20).map(|t| t.name.as_str()).collect();
             return Err(invalid(format!(
                 "there is no sheet {index}; the workbook has {} (counted from 0): {}",
-                sheets.len(),
+                tabs.len(),
                 names.join(", ")
             )));
         };
-        let id = sheet.attr_ns(REL, "id").unwrap_or_default();
-        let relationships = self.package.relationships(&self.part)?;
-        relationships
-            .into_iter()
-            .find(|r| r.id == id && r.kind == format!("{REL}/worksheet") && !r.external)
-            .map(|r| r.target)
-            .ok_or_else(|| {
-                let name = sheet.attr("name").unwrap_or_default();
-                invalid(format!("{name:?} has no cells to write to; it isn't a worksheet"))
-            })
+        tab.part.clone().ok_or_else(|| {
+            invalid(format!("{:?} has no cells to read or write; it isn't a worksheet", tab.name))
+        })
     }
 
-    /// Writes cells to one sheet. Returns whether a formula was replaced.
+    pub fn date_styles(&mut self) -> Result<DateStyles> {
+        let source = self.package.text(&self.part)?;
+        let tree = Tree::parse(&source)?;
+        let settings = tree.root().child(S, "workbookPr").and_then(|e| e.attr("date1904"));
+        let from_1904 = matches!(settings.as_deref(), Some("1" | "true"));
+        match self.package.related(&self.part, "styles")? {
+            Some(styles) => DateStyles::parse(&self.package.text(&styles)?, from_1904),
+            None => Ok(DateStyles::none(from_1904)),
+        }
+    }
+
+    /// The texts that cells refer to by number.
+    pub fn shared_strings(&mut self) -> Result<Vec<String>> {
+        let Some(part) = self.package.related(&self.part, "sharedStrings")? else {
+            return Ok(Vec::new());
+        };
+        let source = self.package.text(&part)?;
+        let tree = Tree::parse(&source)?;
+        Ok(tree.root().children().filter(|e| e.is(S, "si")).map(rich_text).collect())
+    }
+
+    /// Whether Excel will recalculate the formulas when it opens the file,
+    /// so that the results stored now may be out of date.
+    pub fn needs_recalculation(&mut self) -> Result<bool> {
+        let source = self.package.text(&self.part)?;
+        let tree = Tree::parse(&source)?;
+        let settings = tree.root().child(S, "calcPr").and_then(|e| e.attr("fullCalcOnLoad"));
+        Ok(matches!(settings.as_deref(), Some("1" | "true")))
+    }
+
+    /// Writes cells to one sheet. Returns whether a formula was replaced
+    /// or added.
     pub fn write(&mut self, index: usize, writes: &Writes) -> Result<bool> {
         let part = self.worksheet(index)?;
         self.refuse_table_headers(&part, writes)?;
-        let written = sheet::write(&self.package.text(&part)?, writes)?;
+        let dates = self.date_styles()?;
+        let written = sheet::write(&self.package.text(&part)?, writes, &dates)?;
         self.package.set(&part, written.source);
-        Ok(written.removed_formula)
+        let adds_formula = writes.values().any(|value| matches!(value, CellWriteValue::Formula(_)));
+        Ok(written.removed_formula || adds_formula)
     }
 
     /// A table stores its column names a second time, and Excel reports
@@ -102,6 +186,19 @@ impl Workbook {
             }
         }
         Ok(())
+    }
+
+    pub fn tables(&mut self, sheet: &str) -> Result<Vec<TableInfo>> {
+        let mut tables = Vec::new();
+        for relationship in self.package.relationships(sheet)? {
+            if relationship.kind == format!("{REL}/table") && !relationship.external {
+                let source = self.package.text(&relationship.target)?;
+                let tree = Tree::parse(&source)?;
+                let attribute = |name| tree.root().attr(name).unwrap_or_default();
+                tables.push(TableInfo { name: attribute("displayName"), range: attribute("ref") });
+            }
+        }
+        Ok(tables)
     }
 
     /// Excel rebuilds the chain, but reports a chain that lists a cell
